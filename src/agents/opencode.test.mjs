@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 const windows = process.platform === "win32";
 const dir = mkdtempSync(join(tmpdir(), "agentboard plugin "));
@@ -39,7 +40,7 @@ const line = 'const AGENTBOARD = "agentboard";';
 assert.ok(source.includes(line));
 const file = join(dir, "agentboard.mjs");
 writeFileSync(file, source.replace(line, `const AGENTBOARD = ${JSON.stringify(fake)};`));
-const plugin = (await import(file)).default;
+const plugin = (await import(pathToFileURL(file))).default;
 
 const say = (event, text) => writeFileSync(join(dir, `say-${event}`), text);
 const log = () => (existsSync(join(dir, "log")) ? readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
@@ -293,7 +294,7 @@ test("1: MCP tools, aborted turns, compaction and the end", { skip: windows }, a
 test("a missing or broken agentboard changes nothing", async () => {
   const broken = join(dir, "broken.mjs");
   writeFileSync(broken, source.replace(line, `const AGENTBOARD = ${JSON.stringify(join(dir, "nowhere"))};`));
-  const hooks = await (await import(broken)).default.server({
+  const hooks = await (await import(pathToFileURL(broken))).default.server({
     client: { session: { get: async () => ({}), messages: async () => { throw new Error("no"); } } },
     directory: "/w",
   });

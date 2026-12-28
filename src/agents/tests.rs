@@ -471,8 +471,8 @@ fn a_file_that_does_not_parse_is_not_touched() {
         let o = options(home.path());
         let path = put(home.path(), name, bad);
         let before = files(home.path());
-        let e = format!("{:#}", install(id, &o).unwrap_err());
-        assert!(e.contains(&path.display().to_string()), "{e}");
+        let e = format!("{:#}", install(id, &o).unwrap_err()).replace('\\', "/");
+        assert!(e.contains(&path.display().to_string().replace('\\', "/")), "{e}");
         assert_eq!(files(home.path()), before, "nothing else is written either");
         assert!(!status(id, &o).problems.is_empty());
     }
@@ -605,7 +605,13 @@ fn codex_hooks_join_those_in_config_toml() {
     }
     let tools = doc["hooks"]["PostToolUse"].as_array_of_tables().unwrap();
     assert_eq!(tools.get(0).unwrap()["matcher"].as_str(), Some("^apply_patch$"));
-    assert!(tools.get(1).unwrap()["hooks"][0]["command"].as_str().unwrap().ends_with("agentboard hook codex"));
+    // Without the quotes, which a temporary folder on Windows needs.
+    let ours = |text: &str| {
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let tools = doc["hooks"]["PostToolUse"].as_array_of_tables().unwrap();
+        tools.get(1).unwrap()["hooks"][0]["command"].as_str().unwrap().replace('"', "")
+    };
+    assert!(ours(&text).ends_with("agentboard hook codex"));
     assert_eq!(doc["mcp_servers"]["docs"]["url"].as_str(), Some("https://example.com"));
     assert!(status("codex", &o).installed);
     install("codex", &o).unwrap();
@@ -614,7 +620,7 @@ fn codex_hooks_join_those_in_config_toml() {
     o.binary = put(home.path(), "new/agentboard", "");
     assert!(status("codex", &o).outdated);
     install("codex", &o).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains("new/agentboard hook codex"));
+    assert!(ours(&fs::read_to_string(&path).unwrap()).ends_with("new/agentboard hook codex"));
     fs::remove_dir_all(home.path().join("new")).unwrap();
     uninstall("codex", &o).unwrap();
     assert_eq!(files(home.path()), before);
