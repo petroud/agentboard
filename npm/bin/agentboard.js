@@ -45,7 +45,7 @@ async function install(cache, path) {
   if (!target) {
     throw new Failure(
       `there is no ready-made binary for ${process.platform} ${process.arch}.\n` +
-        'Build it with `cargo install agentboard`, or set AGENTBOARD_BINARY to an agentboard binary you already have.',
+        'Build it with `cargo install --locked --git https://github.com/petroud/agentboard`, or set AGENTBOARD_BINARY to an agentboard binary you already have.',
     );
   }
   const archive = `agentboard-${target}.${windows ? 'zip' : 'tar.gz'}`;

@@ -222,7 +222,7 @@ revoke it again.
    | Docker | `docker compose pull && docker compose up -d` |
    | npm | `npm install -g @petroud/agentboard@latest` |
    | the install script | run the script again |
-   | cargo | `cargo install agentboard` |
+   | cargo | `cargo install --locked --git https://github.com/petroud/agentboard` |
 
 4. Update the machines of your team when it suits them: `npx @petroud/agentboard@latest doctor`. The hub
    and the machines can have [different versions](compatibility.md#your-machine-and-the-hub).

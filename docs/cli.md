@@ -13,7 +13,7 @@ of a repo comes from its `origin` remote, so all clones and worktrees have the s
 |---|---|
 | Node 18 or newer | `npm install -g @petroud/agentboard` |
 | nothing (Linux, macOS) | `curl -fsSL https://raw.githubusercontent.com/petroud/agentboard/main/install.sh \| sh` |
-| Rust | `cargo install agentboard`, or `cargo binstall agentboard` to download it and not build it |
+| Rust 1.88 or newer, and a C compiler | `cargo install --locked --git https://github.com/petroud/agentboard` |
 
 You can also use the program without an installation. Write `npx @petroud/agentboard` wherever this page says
 `agentboard`.

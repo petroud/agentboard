@@ -54,7 +54,8 @@ download with the SHA-256 checksum inside this package, and it refuses to run an
 The program stays in `~/.agentboard/cache`.
 
 It runs on Linux (x64, arm64), macOS (x64, arm64) and Windows (x64), with Node 18 or later. On other
-systems, use `cargo install agentboard`.
+systems, build it with
+`cargo install --locked --git https://github.com/petroud/agentboard`.
 
 | Variable | What it does |
 |---|---|

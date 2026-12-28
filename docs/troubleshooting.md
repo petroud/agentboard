@@ -47,7 +47,7 @@ These also help:
 | `could not download …` | the machine cannot reach GitHub. The launcher downloads the program the first time it runs | see the next two rows, or [Proxies](#proxies-and-certificates) |
 | the same, on a machine without a network | the npm package does not contain the program | take the archive from the [releases page](https://github.com/petroud/agentboard/releases) on another machine, unpack it here, and set `AGENTBOARD_BINARY` to its path |
 | the same, in a company with its own mirror | | set `AGENTBOARD_DOWNLOAD_BASE` to a copy of `https://github.com/petroud/agentboard/releases` with the same paths |
-| `there is no ready-made binary for …` | your system is not in the [list](compatibility.md#operating-systems) | `cargo install agentboard`. If you use `npx`, also set `AGENTBOARD_BINARY` to the program that you built |
+| `there is no ready-made binary for …` | your system is not in the [list](compatibility.md#operating-systems) | `cargo install --locked --git https://github.com/petroud/agentboard`. If you use `npx`, also set `AGENTBOARD_BINARY` to the program that you built |
 | `the download does not match its checksum, so it was not run` | the file is damaged, or something changed it on the way | try again on another network. If it happens again, [report it](../SECURITY.md) |
 | `Found no coding agent here` | setup knows an agent by its command or its settings folder | name it: `agentboard setup claude`. For other apps, see [Integrations](integrations.md) |
 

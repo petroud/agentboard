@@ -44,12 +44,12 @@ main() {
 	Linux) os=unknown-linux-musl ;;
 	Darwin) os=apple-darwin ;;
 	MINGW* | MSYS* | CYGWIN*) fail 'on Windows, run "npx @petroud/agentboard" or take the zip from https://github.com/petroud/agentboard/releases' ;;
-	*) fail "there is no ready-made binary for $(uname -s). Build it with: cargo install agentboard" ;;
+	*) fail "there is no ready-made binary for $(uname -s). Build it with: cargo install --locked --git https://github.com/petroud/agentboard" ;;
 	esac
 	case "$(uname -m)" in
 	x86_64 | amd64) cpu=x86_64 ;;
 	arm64 | aarch64) cpu=aarch64 ;;
-	*) fail "there is no ready-made binary for $(uname -m). Build it with: cargo install agentboard" ;;
+	*) fail "there is no ready-made binary for $(uname -m). Build it with: cargo install --locked --git https://github.com/petroud/agentboard" ;;
 	esac
 
 	archive="agentboard-$cpu-$os.tar.gz"
