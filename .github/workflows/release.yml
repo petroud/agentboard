@@ -231,6 +231,16 @@ jobs:
             --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$PUBLISHER" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
           tar -xzf "$file" mcp-publisher
+      - name: Wait until npm serves this version
+        # npm processes a new version for some minutes first. The MCP registry refuses what npm does not have.
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          for _ in $(seq 80); do
+            if curl -fsS -o /dev/null "https://registry.npmjs.org/@petroud/agentboard/$VERSION"; then exit 0; fi
+            sleep 15
+          done
+          exit 1
       - run: ./mcp-publisher validate
       - run: ./mcp-publisher login github-oidc
       - run: ./mcp-publisher publish
