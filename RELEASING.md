@@ -172,8 +172,9 @@ release candidate, by hand.
 4. **Release `0.1.0-rc.1`** as described above. The repository variables do not exist yet, so the
    workflow stops after the GitHub release.
 
-5. **Publish that version by hand**, from exactly that tag. A laptop cannot prove where it built the
-   package, so npm needs `--provenance=false`.
+5. **Publish that version by hand**, from exactly that tag. First turn on two-factor authentication on
+   npm, or it answers 403. A laptop cannot prove where it built the package, so npm needs
+   `--provenance=false`. npm needs a few minutes before other people can install a new package.
 
    ```sh
    git switch --detach v0.1.0-rc.1
@@ -208,8 +209,8 @@ release candidate, by hand.
 
 8. **Release `0.1.0`.**
 
-9. **Make the image public.** Open the package `agentboard` on your GitHub profile, then Package
-   settings, Change visibility.
+9. **Check that the image is public.** Open the package `agentboard` on your GitHub profile. If it is
+   private, choose Package settings, Change visibility.
 
 10. **Close the other way in.** On npm, open the package's publishing access, require two-factor
     authentication and disallow tokens. On crates.io, allow only trusted publishing. Then revoke the

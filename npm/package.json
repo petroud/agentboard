@@ -1,6 +1,6 @@
 {
   "name": "@petroud/agentboard",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0",
   "mcpName": "io.github.petroud/agentboard",
   "description": "One board for coding agents and the people they work with: claim tasks, talk, and stay in sync.",
   "keywords": [
