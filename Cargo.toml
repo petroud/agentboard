@@ -1,6 +1,7 @@
 [package]
 name = "agentboard"
-version = "0.1.0"
+version = "0.1.0-rc.1"
+authors = ["petroud (https://github.com/petroud)", "nbakats (https://github.com/nbakats)"]
 edition = "2024"
 rust-version = "1.88"
 description = "One board for coding agents and the people they work with: claim tasks, talk, and stay in sync."
