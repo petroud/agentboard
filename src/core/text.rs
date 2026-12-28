@@ -1,9 +1,13 @@
-//! Cleaning and checking what people and agents write.
+//! Cleans and checks what people and agents write.
+//!
+//! A text on the board can end up in a terminal, in a chat and in the context of a coding agent. So every
+//! text goes through [`clean`] before we store it.
 
 use super::{OpError, OpResult, invalid};
 
-/// Text that is safe to print in a terminal and to put in front of an agent: no control
-/// characters (escape sequences), and nothing that people can't see but an agent reads.
+/// Make a text safe for a terminal and for an agent. This removes control characters, because they can change
+/// what a terminal shows. It also removes invisible characters, because they can hide instructions that an
+/// agent reads and a person does not see.
 pub fn clean(s: &str) -> String {
     let s = s.replace("\r\n", "\n");
     let mut out = String::with_capacity(s.len());
@@ -13,18 +17,19 @@ pub fn clean(s: &str) -> String {
         let keep = match c {
             '\n' | '\t' => true,
             c if c.is_control() => false,
-            // Scripts and emoji need the joiners and two variation selectors, one at a time and
-            // after a character of their own. Anywhere else they can only hide something.
+            // Some scripts and emoji need the joiners and two of the variation selectors. There they come one
+            // at a time and after a character that is not ASCII. In any other place, they can only hide
+            // something.
             '\u{200C}' | '\u{200D}' => !before.is_ascii() && !matches!(before, '\u{200C}' | '\u{200D}'),
             '\u{FE0E}' | '\u{FE0F}' => {
                 matches!(before, '0'..='9' | '#' | '*')
                     || !before.is_ascii() && !matches!(before, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
             }
-            // Direction marks, zero-width characters and fillers.
+            // Direction marks, zero-width characters and blank fillers.
             '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' => false,
             '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => false,
             '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' => false,
-            // The other variation selectors, and the whole "tags" plane.
+            // The other variation selectors, and a block with invisible copies of the ASCII letters.
             '\u{FE00}'..='\u{FE0D}' | '\u{E0000}'..='\u{E0FFF}' => false,
             _ => true,
         };
@@ -35,19 +40,21 @@ pub fn clean(s: &str) -> String {
     out
 }
 
-/// An agent's name is one short word: it is printed in labels that other agents rely on.
+/// The name of an agent as one short word. It becomes part of labels that other agents trust, so it must not
+/// look like more than a name.
 pub fn agent(s: &str) -> String {
     let word = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     let s: String = s.trim().to_lowercase().chars().take_while(word).take(20).collect();
     if s.is_empty() { "agent".into() } else { s }
 }
 
-/// One line, cleaned, trimmed, at most `max` characters.
+/// A clean text on one line, with single spaces and at most `max` characters.
 pub fn line(s: &str, max: usize) -> String {
     let s = clean(s).split_whitespace().collect::<Vec<_>>().join(" ");
     clip(&s, max)
 }
 
+/// Cut a text to at most `max` characters. If this cuts something, the last character is `…`.
 pub fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -57,8 +64,8 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
-/// A message's text, written like a commit message: subject, body for people, and below a
-/// `---` line the details for agents.
+/// Split a message into subject, body and details. The form is that of a commit message. The body is for
+/// people. The details come after a `---` line and are for agents.
 pub fn split_message(text: &str) -> (String, String, String) {
     let text = clean(text);
     let mut lines = text.trim().lines();
@@ -66,13 +73,14 @@ pub fn split_message(text: &str) -> (String, String, String) {
     let rest: Vec<&str> = lines.collect();
     let (body, details) = split_details(&rest.join("\n"));
     if subject.chars().count() > 200 {
-        // One long paragraph: keep all of it, below a shortened first line.
+        // This is one long paragraph. Keep all of it as the body, and use its start as the subject.
         let body = if body.is_empty() { subject.clone() } else { format!("{subject}\n\n{body}") };
         return (clip(&subject, 140), body, details);
     }
     (subject, body, details)
 }
 
+/// Split at the first line of three or more dashes that is outside a code block.
 pub fn split_details(body: &str) -> (String, String) {
     let lines: Vec<&str> = body.lines().collect();
     let is_rule = |l: &&str| l.trim().len() >= 3 && l.trim().chars().all(|c| c == '-');
@@ -89,6 +97,7 @@ pub fn split_details(body: &str) -> (String, String) {
     }
 }
 
+/// A person's handle, such as `ada`. It may start with `@`.
 pub fn handle(s: &str) -> OpResult<String> {
     let s = s.trim().trim_start_matches('@').to_lowercase();
     let ok = (1..=32).contains(&s.len())
@@ -97,6 +106,7 @@ pub fn handle(s: &str) -> OpResult<String> {
     if ok { Ok(s) } else { Err(invalid("a handle is 1 to 32 letters, digits, - or _")) }
 }
 
+/// A project's id. The error calls it `what`.
 pub fn slug(s: &str, what: &str) -> OpResult<String> {
     let s = s.trim().to_lowercase();
     let ok = (1..=48).contains(&s.len())
@@ -105,6 +115,7 @@ pub fn slug(s: &str, what: &str) -> OpResult<String> {
     if ok { Ok(s) } else { Err(invalid(format!("{what} is 1 to 48 letters, digits, '-', '_' or '.'"))) }
 }
 
+/// A repo's name, without the owner. It keeps its capitals, but `Web` and `web` are the same repo.
 pub fn repo(s: &str) -> OpResult<String> {
     let s = s.trim().trim_end_matches(".git");
     let ok = (1..=100).contains(&s.len())
@@ -113,7 +124,8 @@ pub fn repo(s: &str) -> OpResult<String> {
     if ok { Ok(s.to_string()) } else { Err(invalid("a repo name is letters, digits, '-', '_' or '.'")) }
 }
 
-/// `123` and `#123` are the same issue; anything else becomes a short stable slug.
+/// A task's name. `123` and `#123` are the same issue. In any other name, characters that don't fit become
+/// `-`, so that the same words always give the same task.
 pub fn task(s: &str) -> OpResult<String> {
     let s = s.trim();
     let digits = s.strip_prefix('#').unwrap_or(s);
@@ -135,15 +147,16 @@ pub fn task(s: &str) -> OpResult<String> {
     Ok(out)
 }
 
+/// The key of a task, which is the same everywhere: `web#123` or `web/fix-login`.
 pub fn key(repo: &str, task: &str) -> String {
     if task.starts_with('#') { format!("{repo}{task}") } else { format!("{repo}/{task}") }
 }
 
-/// `web#123`, `web/fix-login`, `#123` or `fix-login` → (repo, task).
+/// The repo and the task in `web#123`, `web/fix-login`, `#123` or `fix-login`. The last two have no repo.
 pub fn parse_key(s: &str) -> (Option<String>, String) {
     let s = s.trim();
     if let Some((r, t)) = s.split_once('#') {
-        // owner/web#123 names the repo web
+        // GitHub writes `owner/web#123`. The repo is `web`.
         let r = r.rsplit('/').next().unwrap_or(r);
         return ((!r.is_empty()).then(|| r.to_string()), format!("#{t}"));
     }
@@ -153,7 +166,7 @@ pub fn parse_key(s: &str) -> (Option<String>, String) {
     }
 }
 
-/// Does the text name this key as a word of its own?
+/// Whether the text contains this key as a separate word. `web#12` is not in `web#123` or `cobweb#12`.
 pub fn names(text: &str, key: &str) -> bool {
     let (text, key) = (text.to_lowercase(), key.to_lowercase());
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
@@ -164,8 +177,10 @@ pub fn names(text: &str, key: &str) -> bool {
     })
 }
 
-/// Refuse what looks like a credential: messages are mirrored to chat and kept.
+/// Refuse a text that seems to contain a key or a token. The board keeps messages and copies them to chat, so
+/// it is hard to remove a secret later.
 pub fn no_secrets(s: &str) -> Result<(), OpError> {
+    // How a secret starts, what it is, and how many characters must follow before we count it as a real one.
     const PREFIXES: &[(&str, &str, usize)] = &[
         ("sk-ant-", "an Anthropic key", 20),
         ("sk-proj-", "an OpenAI key", 20),

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Runs the `agentboard` binary for this platform, downloading it the first time.
-// Nothing here may write to stdout: it belongs to the binary (`agentboard mcp` speaks JSON-RPC on it).
+// Runs the `agentboard` binary for this platform. The first time, it downloads the binary.
+//
+// This file must never write to stdout, because that belongs to the binary. `agentboard mcp` uses it for JSON-RPC.
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants, homedir } from 'node:os';
@@ -29,6 +30,7 @@ function progress(text) {
   if (process.stderr.isTTY) process.stderr.write(`agentboard: ${text}\n`);
 }
 
+/** The path of the binary. Installs it first if necessary. AGENTBOARD_BINARY replaces it. */
 async function binary() {
   if (process.env.AGENTBOARD_BINARY) return process.env.AGENTBOARD_BINARY;
   const cache = join(process.env.AGENTBOARD_HOME || join(homedir(), '.agentboard'), 'cache');
@@ -37,6 +39,7 @@ async function binary() {
   return path;
 }
 
+/** Downloads this version, checks it and puts it in the cache. */
 async function install(cache, path) {
   const target = TARGETS[`${process.platform}-${process.arch}`];
   if (!target) {
@@ -61,12 +64,12 @@ async function install(cache, path) {
     );
   }
 
-  // Unpack next to the final place and rename: another launch sees no binary or a whole one.
+  // Unpack in a temporary folder of the cache and then rename. So another launch never sees half a binary.
   mkdirSync(cache, { recursive: true, mode: 0o700 });
   const temp = mkdtempSync(join(cache, '.tmp-'));
   try {
     writeFileSync(join(temp, archive), data);
-    // On Windows `tar` may be Git's GNU tar, which can't read zip. The system's own can.
+    // On Windows, `tar` can be the GNU tar of Git, which can't read zip. The tar of Windows can.
     const tar = windows ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
     const unpacked = spawnSync(tar, ['-xf', archive, exe], { cwd: temp, encoding: 'utf8' });
     if (unpacked.status !== 0) {
@@ -77,7 +80,7 @@ async function install(cache, path) {
     try {
       renameSync(join(temp, exe), path);
     } catch (error) {
-      // Windows refuses to replace a running program: another launch was first, use its copy.
+      // Windows does not replace a program that runs. Then another launch was faster, so use its copy.
       if (!existsSync(path)) throw error;
     }
   } finally {
@@ -86,7 +89,10 @@ async function install(cache, path) {
   removeOld(cache);
 }
 
-/** The archive's SHA-256, from the list the release workflow puts into the npm package. */
+/**
+ * The SHA-256 of an archive, from the list that the release workflow puts in the npm package. A git checkout has no
+ * such list, so there it comes from the release itself.
+ */
 async function checksum(archive, release) {
   const list = join(root, 'checksums.json');
   let found;
@@ -107,7 +113,7 @@ async function checksum(archive, release) {
 async function download(url, redirects = 5) {
   const secure = url.startsWith('https:');
   const { Agent, get } = await import(secure ? 'node:https' : 'node:http');
-  // `proxyEnv` makes Node honour HTTPS_PROXY and NO_PROXY; versions before 22.21 and 24.5 ignore it.
+  // `proxyEnv` makes Node use HTTPS_PROXY and NO_PROXY. Versions before 22.21 and 24.5 ignore it.
   const agent = new Agent({ proxyEnv: process.env });
   return new Promise((resolve, reject) => {
     const fail = (why) => {
@@ -147,7 +153,7 @@ function proxySupported() {
   return major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21);
 }
 
-/** Removes versions older than this one, and what a killed download left behind. */
+/** Removes older versions, and temporary folders that a stopped download left more than an hour ago. */
 function removeOld(cache) {
   for (const name of readdirSync(cache)) {
     const path = join(cache, name);
@@ -157,17 +163,18 @@ function removeOld(cache) {
         : /^\d+\.\d+\.\d+/.test(name) && name.localeCompare(version, 'en', { numeric: true }) < 0;
       if (old) rmSync(path, { recursive: true, force: true });
     } catch {
-      // In use (Windows) or already removed by another launch.
+      // The version is in use on Windows, or another launch already removed it.
     }
   }
 }
 
+/** Runs the binary in place of this program: with the same arguments, signals and exit code. */
 function run(path) {
   const child = spawn(path, process.argv.slice(2), { stdio: 'inherit' });
   const forwarded = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   for (const signal of forwarded) {
     process.on(signal, () => {
-      // Ctrl-C in a terminal reaches the binary directly; a second one could mean "quit now" to it.
+      // The terminal sends Ctrl+C to the binary too. A second one from here could make it quit at once.
       if (signal === 'SIGINT' && process.stdin.isTTY) return;
       child.kill(signal);
     });

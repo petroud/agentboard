@@ -1,4 +1,5 @@
-// A fake GitHub release on a local web server, with a small script (cmd.exe on Windows) as `agentboard`.
+// A fake GitHub release on a local web server, for the tests here. Its `agentboard` is a small script, or cmd.exe on
+// Windows.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -85,7 +86,7 @@ export async function setup(t) {
   return { dir, root, home, env, base, served, requests, checksums, hash, launcher };
 }
 
-/** Runs a command to its end. `started` gets the process and what it has printed so far. */
+/** Runs a command to its end. `started` gets the process and the output so far. */
 export function run(command, args, { env, input = '', started, cwd } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { env, cwd });

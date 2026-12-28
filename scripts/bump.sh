@@ -41,11 +41,11 @@ case "$version" in
 *-*) cp CHANGELOG.md "$temp/CHANGELOG.md" ;;
 *)
 	if grep -qF "## [$version]" CHANGELOG.md; then
-		# Written by hand: only the date may be missing.
+		# Somebody already wrote the section for this version. Set only its date.
 		awk -v v="$version" -v h="$heading" '$0 == "## [" v "]" { $0 = h } { print }' CHANGELOG.md >"$temp/CHANGELOG.md"
 	else
 		grep -q '^## \[Unreleased\]' CHANGELOG.md || fail 'CHANGELOG.md has no "## [Unreleased]" heading'
-		# The new heading, and the links at the end: [Unreleased]: …/compare/vOLD...HEAD
+		# Add the new heading. Then change the links at the end: [Unreleased]: …/compare/vOLD...HEAD
 		awk -v v="$version" -v h="$heading" '
 			!done && /^## \[Unreleased\]/ { print; print "\n" h; done = 1; next }
 			/^\[Unreleased\]: .*\/compare\/v.*\.\.\.HEAD$/ {

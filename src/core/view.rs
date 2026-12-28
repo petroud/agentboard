@@ -1,4 +1,6 @@
-//! The JSON objects of docs/api.md, read from the database.
+//! The JSON objects of docs/api.md, from the database.
+//!
+//! One function makes each kind of object, so it looks the same in every answer.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -20,6 +22,7 @@ pub fn session(r: &Row) -> Sql<Value> {
     )
 }
 
+/// A person with their live sessions. `None` if there is no such person or they left the board.
 pub fn person(c: &Connection, id: &str) -> Sql<Option<Value>> {
     let base = c
         .prepare_cached(
@@ -58,6 +61,7 @@ pub fn channel(r: &Row) -> Sql<Value> {
         "last_ok": r.get::<_, Option<i64>>("last_ok")?, "error": r.get::<_, Option<String>>("error")?}))
 }
 
+/// A project with its repos, its channels and the number of active claims.
 pub fn project(c: &Connection, id: &str) -> Sql<Option<Value>> {
     let base = c
         .prepare_cached("SELECT id, name, about, github FROM projects WHERE id = ?1")?
@@ -84,12 +88,15 @@ pub fn projects(c: &Connection) -> Sql<Vec<Value>> {
     Ok(ids.iter().map(|id| project(c, id)).collect::<Sql<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
+/// The project that a repo belongs to, if there is one.
 pub fn project_of(c: &Connection, repo: &str) -> Sql<Option<String>> {
     c.prepare_cached("SELECT project FROM repos WHERE name = ?1 COLLATE NOCASE")?
         .query_row([repo], |r| r.get(0))
         .optional()
 }
 
+/// The web address of the issue for a numbered task. It is below the address of the repo, or else below the
+/// project's GitHub owner.
 fn task_url(c: &Connection, repo: &str, task: &str) -> Sql<Option<String>> {
     let Some(n) = task.strip_prefix('#') else { return Ok(None) };
     let found: Option<(Option<String>, Option<String>)> = c
@@ -105,6 +112,7 @@ fn task_url(c: &Connection, repo: &str, task: &str) -> Sql<Option<String>> {
     })
 }
 
+/// A claim with its reviews.
 pub fn claim(c: &Connection, id: i64) -> Sql<Option<Value>> {
     let base = c
         .prepare_cached("SELECT * FROM claims WHERE id = ?1")?
@@ -137,6 +145,7 @@ pub fn claim(c: &Connection, id: i64) -> Sql<Option<Value>> {
     Ok(Some(v))
 }
 
+/// Claims, newest first. `status` is `active`, `closed` (done or released) or `all`.
 pub fn claims(c: &Connection, project: Option<&str>, status: &str, limit: i64) -> Sql<Vec<Value>> {
     let filter = match status {
         "closed" => "status != 'active'",
@@ -152,6 +161,7 @@ pub fn claims(c: &Connection, project: Option<&str>, status: &str, limit: i64) -
     Ok(ids.iter().map(|id| claim(c, *id)).collect::<Sql<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
+/// A message with its answer, its claim, its readers and its copies in chat.
 pub fn message(c: &Connection, id: i64) -> Sql<Option<Value>> {
     let base = c
         .prepare_cached(
@@ -230,6 +240,8 @@ pub fn messages(c: &Connection, ids: &[i64]) -> Sql<Vec<Value>> {
     Ok(ids.iter().map(|id| message(c, *id)).collect::<Sql<Vec<_>>>()?.into_iter().flatten().collect())
 }
 
+/// What happened, newest first. This leaves out read receipts and news from chat sync, because they only make
+/// open pages reload.
 pub fn activity(c: &Connection, project: Option<&str>, before: Option<i64>, limit: i64) -> Sql<Vec<Value>> {
     rows(
         c,
@@ -249,6 +261,7 @@ pub fn event(r: &Row) -> Sql<Value> {
         "message": r.get::<_, Option<i64>>("message")?}))
 }
 
+/// The last five events of a task, from all of its claims.
 pub fn claim_history(c: &Connection, repo: &str, task: &str) -> Sql<Vec<Value>> {
     rows(
         c,
@@ -267,6 +280,8 @@ pub fn rule(r: &Row) -> Sql<Value> {
         "updated_by": r.get::<_, String>("updated_by")?, "updated": r.get::<_, i64>("updated")?}))
 }
 
+/// The rules that apply in a project. The rules for all projects come first. Without a project, this returns
+/// all rules.
 pub fn rules(c: &Connection, project: Option<&str>) -> Sql<Vec<Value>> {
     rows(
         c,

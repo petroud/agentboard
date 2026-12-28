@@ -1,4 +1,4 @@
-//! The `hooks` object that Claude Code and Codex share:
+//! The `hooks` object in the config of Claude Code and Codex. Both use the same format:
 //! `{"hooks": {"Stop": [{"matcher": "…", "hooks": [{"type": "command", …}]}]}}`.
 
 use std::path::Path;
@@ -10,7 +10,7 @@ use super::files::{Plan, read_json};
 use super::json::At::{Item, Key};
 use super::json::Doc;
 
-/// Whether a command handler is one that agentboard wrote for `agent`, with or without `args`.
+/// Whether we wrote this handler for `agent`. It is ours if it runs `agentboard hook <agent>`.
 pub fn ours(handler: &Value, agent: &str) -> bool {
     let Some(command) = handler["command"].as_str() else { return false };
     let (program, args) = match handler["args"].as_array() {
@@ -25,11 +25,11 @@ pub fn ours(handler: &Value, agent: &str) -> bool {
     matches!(name, "agentboard" | "agentboard.exe") && known.contains(&args)
 }
 
-/// The program and the rest of a command line that [`shell`] wrote.
+/// Split a command line that [`shell`] wrote into the program and the rest.
 fn split(command: &str) -> Option<(String, String)> {
     let (program, rest) = match command.chars().next()? {
         '\'' => {
-            // A quote in the path is written '\'' and may have a space after it.
+            // [`quote`] writes a quote in the path as '\''. There can be a space after it.
             let mut end = 1 + command[1..].find('\'')?;
             while command[end..].starts_with("'\\''") {
                 end += 4 + command[end + 4..].find('\'')?;
@@ -48,7 +48,7 @@ fn split(command: &str) -> Option<(String, String)> {
     Some((program, rest.trim().to_string()))
 }
 
-/// A command line for `sh`, or for `cmd.exe` on Windows.
+/// Make a command line for `sh`, or for `cmd.exe` on Windows.
 pub fn shell(program: &Path, args: &str) -> String {
     let p = program.display().to_string();
     let plain = |c: char| c.is_alphanumeric() || "/._-+:@%\\".contains(c);
@@ -58,11 +58,12 @@ pub fn shell(program: &Path, args: &str) -> String {
     if p.chars().all(|c| plain(c) && c != '\\') { format!("{p} {args}") } else { format!("{} {args}", quote(&p)) }
 }
 
+/// Quote a text for `sh`.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Where our handlers are for one event: (group, handler).
+/// The positions of our handlers for one event, as (group, handler).
 pub fn places(doc: &Value, event: &str, agent: &str) -> Vec<(usize, usize)> {
     let groups = doc["hooks"][event].as_array().into_iter().flatten().enumerate();
     groups
@@ -73,12 +74,13 @@ pub fn places(doc: &Value, event: &str, agent: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Whether any of our handlers is there.
 pub fn present(doc: &Value, agent: &str) -> bool {
     doc["hooks"].as_object().is_some_and(|o| o.keys().any(|event| !places(doc, event, agent).is_empty()))
 }
 
-/// Make `wanted` (event, handler) the only handlers of ours. One that is already there is
-/// changed in place: Codex remembers a person's approval by its position.
+/// Change the file so that `wanted`, a list of (event, handler), are our only handlers in it. If a handler is
+/// already there, it keeps its position, because Codex saves a person's approval by position.
 pub fn sync(doc: &mut Doc, path: &Path, agent: &str, wanted: &[(&str, Value)]) -> Result<()> {
     let v = doc.value();
     let shape = |what: &str| {
@@ -145,7 +147,7 @@ pub fn sync(doc: &mut Doc, path: &Path, agent: &str, wanted: &[(&str, Value)]) -
     Ok(())
 }
 
-/// Take our handlers out of the file at `path`, and what was only there for them.
+/// Remove our handlers from the file at `path`, and also the groups and events that are then empty.
 pub fn uninstall(plan: &mut Plan, path: &Path, agent: &str) -> Result<()> {
     let Some(mut doc) = read_json(path)? else { return Ok(()) };
     if !present(&doc.value(), agent) {
@@ -162,7 +164,8 @@ pub fn uninstall(plan: &mut Plan, path: &Path, agent: &str) -> Result<()> {
     Ok(())
 }
 
-/// Without events that have no hooks: having them or not means the same.
+/// The same settings without the events that have no hooks. Such an event has no effect, so a comparison must
+/// ignore it.
 fn bare(mut v: Value) -> Value {
     if let Some(hooks) = v["hooks"].as_object_mut() {
         hooks.retain(|_, e| e.as_array().is_none_or(|l| !l.is_empty()));

@@ -1,4 +1,5 @@
-//! `agentboard demo`: a made-up team at work, on a throwaway board.
+//! `agentboard demo`: a board with an example team. It is in a temporary folder, which the demo removes at
+//! the end. The demo uses the same operations as real people and agents.
 
 use std::sync::Arc;
 
@@ -9,9 +10,10 @@ use serde_json::{Value, json};
 use crate::core::{Actor, Board, Kind, OpError};
 use crate::server;
 
+/// Fill a new board, run its server and open the web UI, until Ctrl+C.
 pub fn run(port: u16, open: bool) -> Result<()> {
     let dir = std::env::temp_dir().join(format!("agentboard-demo-{}", crate::core::random_token(6)));
-    // SAFETY: nothing else runs yet: this is the first thing `demo` does.
+    // SAFETY: no other thread runs yet, so nobody reads the environment at the same time.
     unsafe { std::env::set_var("AGENTBOARD_HOME", &dir) };
     let board = Arc::new(Board::open(&dir)?);
     seed(&board)?;
@@ -28,7 +30,8 @@ pub fn run(port: u16, open: bool) -> Result<()> {
     r
 }
 
-/// The story is told backwards in time: every step is made now, then moved into the past.
+/// Fill the board with a few days of work. The board can only record what happens now. So `step` runs each
+/// operation now and then moves the new rows into the past.
 pub fn seed(b: &Board) -> Result<()> {
     b.found("ada", "Ada")?;
     b.tx(|c| {

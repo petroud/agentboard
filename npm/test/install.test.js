@@ -1,4 +1,4 @@
-// install.sh at the root of the repository, against the same fake release as the launcher.
+// Tests of install.sh at the root of the repository, with the fake release from release.js.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

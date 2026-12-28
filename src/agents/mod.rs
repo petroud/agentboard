@@ -1,7 +1,7 @@
-//! The coding agents Agent Board knows: how to add its hooks and skill to each one's own config,
-//! and how to translate between their hook formats and `crate::hook`.
+//! The coding agents that Agent Board knows. Each one has a file here, which defines an [`Agent`]: how to add
+//! our hooks and the skill to its config, and how to translate its hook format for `crate::hook`.
 //!
-//! What an agent does and doesn't support is in docs/agents.md.
+//! docs/agents.md says what each agent supports.
 
 mod antigravity;
 mod claude;
@@ -23,7 +23,7 @@ use serde_json::Value;
 use crate::hook::{Call, Event};
 use files::Plan;
 
-/// The reference that agents load when they need more than the briefing.
+/// The skill. An agent loads it when it needs more than the briefing.
 const SKILL: &str = include_str!("../../skills/agentboard/SKILL.md");
 /// What `agentboard hook` prints and its exit code.
 #[derive(Debug, Default, PartialEq)]
@@ -39,32 +39,35 @@ impl Reply {
     }
 }
 
+/// Whether an agent is on this machine.
 #[derive(Debug, Clone, Serialize)]
 pub struct Detected {
     pub id: &'static str,
     pub name: &'static str,
     pub found: bool,
-    /// What gave it away, or an empty string.
+    /// How we know that it is here: its command or a folder. Empty if it is not here.
     pub how: String,
 }
 
+/// What setup did, or would do, with one file.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Change {
     pub path: PathBuf,
-    /// created, updated, unchanged, backup, removed, or kept (someone else's file)
+    /// `created`, `updated`, `unchanged`, `backup`, `removed`, or `kept` for a file that is not ours.
     pub what: &'static str,
     pub note: String,
 }
 
+/// How the setup of an agent looks now.
 #[derive(Debug, Default, Serialize)]
 pub struct Status {
     pub installed: bool,
-    /// `install` would change something.
+    /// [`install`] would change something, for example after an update of Agent Board.
     pub outdated: bool,
     pub problems: Vec<String>,
 }
 
-/// Where everything goes. The folders are each agent's own, wherever its variables put them.
+/// Where the files of each agent are. An agent's own environment variables can move its folder.
 pub struct Options {
     pub binary: PathBuf,
     pub dry_run: bool,
@@ -75,7 +78,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// `binary`: the program that hooks call. It should stay where it is across updates.
+    /// `binary` is the program that the hooks call. It must be a path that stays the same after an update.
     pub fn new(binary: PathBuf, dry_run: bool) -> Self {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let mut o = Options::at(&std::env::home_dir().unwrap_or_else(|| PathBuf::from(".")), binary, dry_run);
@@ -85,6 +88,7 @@ impl Options {
         o
     }
 
+    /// The usual folders under `home`, without environment variables. The tests use this too.
     fn at(home: &Path, binary: PathBuf, dry_run: bool) -> Self {
         Options {
             binary,
@@ -97,29 +101,32 @@ impl Options {
     }
 }
 
-/// One coding agent.
+/// One coding agent: what `agentboard setup` and `agentboard hook` must know about it.
 struct Agent {
     id: &'static str,
     name: &'static str,
-    /// Its command, and folders that show it is or was used here.
+    /// The name of its command.
     command: &'static str,
+    /// Folders that exist when somebody uses this agent here.
     folders: fn(&Options) -> Vec<PathBuf>,
     install: fn(&mut Plan, &Options) -> Result<()>,
     uninstall: fn(&mut Plan, &Options) -> Result<()>,
     installed: fn(&Options) -> bool,
+    /// What keeps the hooks from working, for `agentboard doctor`.
     problems: fn(&Options) -> Vec<String>,
-    /// What a hook call means; `None` when there is nothing to do. `bool`: this is the
-    /// waiter of an idle session.
+    /// Translate the input of a hook. Returns `None` if there is nothing to do. The flag is true for the
+    /// process that waits for messages while the session is idle.
     read: fn(&Value, bool) -> Option<Call>,
-    /// The text in the agent's own format.
+    /// Put our text in the format that the agent expects. The flag is the same as in `read`.
     write: fn(&Call, String, bool) -> Reply,
-    /// What it wants to read when there is no text.
+    /// What the agent expects on stdout when we have no text.
     silent: &'static str,
-    /// How long an idle session waits for a message, where one can be woken.
+    /// How long an idle session waits for a message. Zero if a hook can't wake this agent.
     wait: Duration,
-    /// Goes below the briefing.
+    /// A text to add below the briefing.
     hint: &'static str,
-    /// Its shell finds `agentboard`: we could add the folder to its PATH.
+    /// The agent's shell always finds `agentboard`, because we can add its folder to the PATH there. For other
+    /// agents, the briefing gives the full path if necessary.
     finds_agentboard: bool,
 }
 
@@ -135,8 +142,8 @@ fn agent(id: &str) -> Result<&'static Agent> {
     }
 }
 
-/// `agentboard hook <agent> [wait]`. Hooks run inside someone's session, so whatever goes wrong
-/// here is silent: no output and exit code 0.
+/// `agentboard hook <agent> [wait]`. A hook must not disturb the session that it runs in. So after any error
+/// there is no message and the exit code is 0.
 pub fn hook(id: &str, mode: Option<&str>, stdin: &str) -> Reply {
     let host = Host {
         env: &|k| std::env::var(k).ok().filter(|v| !v.is_empty()),
@@ -147,7 +154,7 @@ pub fn hook(id: &str, mode: Option<&str>, stdin: &str) -> Reply {
     respond(id, mode, stdin, &host)
 }
 
-/// The world outside a hook, so that tests can replace it.
+/// What a hook uses from the outside. A test can replace it.
 struct Host<'a> {
     env: &'a dyn Fn(&str) -> Option<String>,
     run: &'a dyn Fn(&Call) -> Option<String>,
@@ -155,6 +162,7 @@ struct Host<'a> {
     exe: Option<PathBuf>,
 }
 
+/// [`hook`], with the outside as a parameter.
 fn respond(id: &str, mode: Option<&str>, stdin: &str, host: &Host) -> Reply {
     let Ok(agent) = agent(id) else { return Reply::default() };
     let wait = match mode {
@@ -191,14 +199,14 @@ fn respond(id: &str, mode: Option<&str>, stdin: &str, host: &Host) -> Reply {
     answer().unwrap_or_else(|| Reply { stdout: agent.silent.into(), ..Reply::default() })
 }
 
-/// Session ids end up in file names and in a shell script.
+/// Whether a session id is safe. We use it in file names and in a shell script.
 fn valid_session(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         && !s.starts_with('.')
 }
 
-/// The agent and session this process runs in, when a coding agent started it.
+/// The agent and the session that started this process. `None` if no coding agent did.
 pub fn session_from_env() -> Option<(String, String)> {
     session_from(&|k| std::env::var(k).ok())
 }
@@ -208,7 +216,8 @@ fn session_from(env: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)
     if let Some(s) = get("AGENTBOARD_SESSION") {
         return Some((get("AGENTBOARD_AGENT").unwrap_or_else(|| "agent".into()), s));
     }
-    // CODEX_SESSION_ID is the one its hooks are given, also in subagents.
+    // CODEX_SESSION_ID comes before CODEX_THREAD_ID, because Codex gives its hooks the first one, also in
+    // subagents.
     [
         ("claude", "CLAUDE_CODE_SESSION_ID"),
         ("codex", "CODEX_SESSION_ID"),
@@ -226,6 +235,7 @@ fn on_path(command: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
     std::env::split_paths(&path).any(|d| names.iter().any(|ext| d.join(format!("{command}{ext}")).is_file()))
 }
 
+/// Look for each agent on this machine.
 pub fn detect() -> Vec<Detected> {
     detect_in(&Options::new(PathBuf::new(), true), &|k| std::env::var(k).ok())
 }
@@ -244,19 +254,21 @@ fn detect_in(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> Vec<Detected>
         .collect()
 }
 
+/// Add our hooks and the skill to an agent. If they are there already, this updates them.
 pub fn install(id: &str, o: &Options) -> Result<Vec<Change>> {
     let mut plan = Plan::default();
     (agent(id)?.install)(&mut plan, o)?;
     plan.apply(o.dry_run)
 }
 
-/// Take out exactly what [`install`] put in.
+/// Remove what [`install`] added, and nothing else.
 pub fn uninstall(id: &str, o: &Options) -> Result<Vec<Change>> {
     let mut plan = Plan::default();
     (agent(id)?.uninstall)(&mut plan, o)?;
     plan.apply(o.dry_run)
 }
 
+/// Check the setup of an agent without a change to any file.
 pub fn status(id: &str, o: &Options) -> Status {
     let Ok(a) = agent(id) else { return Status::default() };
     let mut s = Status { installed: (a.installed)(o), ..Status::default() };
@@ -279,9 +291,9 @@ pub fn status(id: &str, o: &Options) -> Status {
     s
 }
 
-/// How to connect an agent that runs elsewhere to the board at `url`, with a key in
-/// `AGENTBOARD_KEY`. `id`: one of ours, or anything else for the general form.
-#[allow(dead_code)] // for `agentboard key new`
+/// The command or config that connects an agent on another machine to the board at `url`. The key is in the
+/// environment variable `AGENTBOARD_KEY`. For an unknown `id`, this returns the general form of the config.
+#[allow(dead_code)] // only the tests use it
 pub fn cloud_snippet(id: &str, url: &str) -> String {
     let url = format!("{}/mcp", url.trim_end_matches('/').trim_end_matches("/mcp"));
     match id {
@@ -299,8 +311,8 @@ pub fn cloud_snippet(id: &str, url: &str) -> String {
     }
 }
 
-/// The lines for an agent's own instructions file. Hooks bring the full briefing at session
-/// start; this is for the sessions where they are off or not approved yet.
+/// The lines for the agent's own instructions file. The hooks bring the full briefing at the start of a
+/// session. These lines are for sessions where the hooks are off or a person did not approve them yet.
 fn instructions(o: &Options) -> String {
     format!(
         "## Agent Board: the shared work board\n\n\
@@ -311,7 +323,7 @@ fn instructions(o: &Options) -> String {
     )
 }
 
-/// `v[key]` as text, empty when it isn't there.
+/// `v[key]` as text. Empty if it is not there.
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }

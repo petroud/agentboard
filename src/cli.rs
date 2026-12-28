@@ -1,4 +1,8 @@
-//! The `agentboard` command.
+//! The `agentboard` command. It reads the arguments, calls the board through [`Client`] and prints the
+//! answer.
+//!
+//! Most commands run one operation of docs/api.md. A person gets text that is easy to read. An agent gets the
+//! text of other people fenced and labelled, as from its hooks. `--json` prints the answer without a change.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -13,6 +17,9 @@ use crate::config::{self, Config, DEFAULT_PORT, Hub};
 use crate::core::{Kind, OpError, text};
 use crate::render::{self, Paint};
 use crate::{agents, demo, mcp, server};
+
+// The `///` comments on the types that clap reads, down to `Channel`, are the text of `--help`. Write them
+// for the people who use the command. Notes for the people who read the code start with `//`.
 
 /// One board for coding agents and the people they work with: claim tasks, talk, and stay in
 /// sync.
@@ -404,6 +411,9 @@ fn duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs.min(7 * 86400)))
 }
 
+/// Run the command and return the exit code. 0 means that it worked. 2 means that somebody else has the task.
+/// 3 means that a house rule blocks it. 4 means that a wait ended without a message. 1 is any other error.
+/// Scripts and agents rely on these codes.
 pub fn main() -> i32 {
     let cli = Cli::parse();
     match run(&cli) {
@@ -433,7 +443,8 @@ pub fn main() -> i32 {
     }
 }
 
-/// `web#12`, `#12`, `fix-login`… with the repo filled in from where you are.
+/// The parameters for a task such as `web#12`, `#12` or `fix-login`. If the task has no repo, this uses the
+/// repo of the current folder.
 fn task(s: &str) -> Result<Value> {
     let (repo, task) = text::parse_key(s);
     let repo = match repo {
@@ -444,6 +455,8 @@ fn task(s: &str) -> Result<Value> {
     };
     Ok(json!({"repo": repo, "task": task}))
 }
+/// Add `more` to `v`. This skips what is null in `more`, so we don't send an option that the person did not
+/// give.
 fn with(mut v: Value, more: Value) -> Value {
     for (k, x) in more.as_object().into_iter().flatten() {
         if !x.is_null() {
@@ -453,6 +466,7 @@ fn with(mut v: Value, more: Value) -> Value {
     v
 }
 
+/// The project of the current folder, if its repo is in one.
 fn here(c: &Client) -> Result<Option<String>> {
     let Some((repo, _)) = config::repo_at(&std::env::current_dir()?) else { return Ok(None) };
     Ok(crate::hook::project_of(&c.call("projects", json!({}))?, &repo))
@@ -463,14 +477,15 @@ fn run(cli: &Cli) -> Result<i32> {
     let Some(cmd) = &cli.cmd else {
         return status(cli, &p, None, false);
     };
-    // Not from a hook, which has to be quick, and is that copy itself.
+    // Skip this for hooks. They must be quick, and the program that they run is that copy itself.
     if !matches!(cmd, Cmd::Hook { .. }) {
         refresh_copy();
     }
-    // Prints JSON when asked, otherwise what the closure makes of it.
+    // Print an answer. With `--json` this is the JSON, and otherwise the text that the closure makes from it.
     let show = |v: &Value, f: &dyn Fn(&Value) -> String| {
         if cli.json { println!("{v:#}") } else { print!("{}", f(v)) }
     };
+    // Run an operation on a claim. Then print that it worked and the warnings of the house rules.
     let act = |op: &str, params: Value, say: &str| -> Result<i32> {
         let v = Client::open()?.call(op, params)?;
         show(&v, &|v| {
@@ -577,7 +592,7 @@ fn run(cli: &Cli) -> Result<i32> {
             let started = Instant::now();
             while started.elapsed() < *max {
                 std::thread::sleep(Duration::from_secs(2).min(max.saturating_sub(started.elapsed())));
-                // A hub that is away for a moment is no reason to give up on the answer.
+                // If the hub does not answer now, try again. The question is still on the board.
                 let Ok(now) = c.call("thread", json!({"id": v["id"]})) else { continue };
                 let answer = &now["root"]["answer"];
                 if !answer.is_null() {
@@ -789,12 +804,13 @@ fn stdin() -> Result<String> {
     Ok(s)
 }
 
-/// The user of the agent that runs this command, if one does. An agent gets what others wrote
-/// fenced and labelled, the same as from its hooks; people get it laid out for reading.
+/// The person whose agent runs this command, or `None` if a person runs it. An agent gets the text of other
+/// people fenced and labelled, as from its hooks.
 fn agent(c: &Client) -> Option<&str> {
     (c.actor.kind == Kind::Agent).then_some(c.actor.person.as_str())
 }
 
+/// Messages as text, for a person or for an agent. If there are none, the text is `none`.
 fn messages(c: &Client, p: &Paint, v: &Value, none: &str) -> String {
     match (v.as_array().filter(|l| !l.is_empty()), agent(c)) {
         (None, _) => none.to_string(),
@@ -803,6 +819,7 @@ fn messages(c: &Client, p: &Paint, v: &Value, none: &str) -> String {
     }
 }
 
+/// The same for claims.
 fn claims(c: &Client, p: &Paint, list: &Value) -> String {
     match agent(c) {
         Some(_) => render::claims_for_agent(list, &c.actor, true),
@@ -810,6 +827,7 @@ fn claims(c: &Client, p: &Paint, list: &Value) -> String {
     }
 }
 
+/// One line of `agentboard log`.
 fn event_line(p: &Paint, e: &Value) -> String {
     let kind = e["kind"].as_str().unwrap_or("");
     let who = match (e["person"].as_str(), e["agent"].as_str()) {
@@ -936,6 +954,7 @@ fn project(cli: &Cli, p: &Paint, x: &Project) -> Result<()> {
     Ok(())
 }
 
+/// A house rule as text. A rule in a preset has no id yet.
 fn rule_line(p: &Paint, r: &Value) -> String {
     let on = r["on"].as_str().unwrap_or("");
     let needs = match (r["require"].as_str(), r["value"].as_i64()) {
@@ -1049,6 +1068,7 @@ fn key(cli: &Cli, p: &Paint, x: &Key) -> Result<()> {
     Ok(())
 }
 
+/// Ask the person something. The question goes to stderr, so that stdout has only the answer of the command.
 fn ask_line(question: &str) -> Result<String> {
     eprint!("{question}");
     std::io::stderr().flush()?;
@@ -1059,7 +1079,8 @@ fn ask_line(question: &str) -> Result<String> {
 
 fn connect(p: &Paint, kind: &str) -> Result<()> {
     let c = Client::open()?;
-    // From the environment or stdin, never an argument: arguments show up in `ps` and history.
+    // Read the token from the environment or from stdin. We don't accept it as an argument, because arguments
+    // are visible in `ps` and in the history of the shell.
     let var = format!("AGENTBOARD_{}_TOKEN", kind.to_uppercase());
     let token = match std::env::var(&var) {
         Ok(t) if !t.is_empty() => t,
@@ -1138,7 +1159,7 @@ fn channel(cli: &Cli, p: &Paint, x: &Channel) -> Result<()> {
     Ok(())
 }
 
-/// Is this http address on this very machine?
+/// Whether this is an http address on this machine. For any other hub, the address must start with https.
 fn loopback(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1149,8 +1170,9 @@ fn loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+/// Join a hub with an invite code, or with a key that the person already has.
 fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Option<&str>) -> Result<()> {
-    // Either `join URL CODE` or the browser link itself, `https://…/join#CODE`.
+    // The person can give `join URL CODE` or the link of the invite, `join https://…/join#CODE`.
     let (base, tail) = match url.split_once("/join#") {
         Some((b, c)) => (b, Some(c)),
         None => (url, None),
@@ -1164,8 +1186,8 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
         bail!("this machine is on {} already; run agentboard leave first", h.url);
     }
     let tty = std::io::stdin().is_terminal();
-    // Other users of this machine can see a command's arguments, so a key never goes there. An
-    // invite may, for scripts, but we ask for it.
+    // Other users of this machine can see the arguments of a command, so we refuse a key there. We accept the
+    // code of an invite for scripts, because it works only a few times. If it is missing, we ask for it.
     let code = match (code.or(tail), std::env::var("AGENTBOARD_KEY")) {
         (Some(c), _) if c.starts_with("agentboard_") => {
             bail!("a key doesn't belong on the command line: leave it out, and paste it when asked")
@@ -1215,7 +1237,9 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
     Ok(())
 }
 
-/// Hooks run after every tool call, so they call a fixed copy of this program, not npx.
+/// Copy this program to `~/.agentboard/bin` and return that path. Hooks run after every tool call, and `npx`
+/// is too slow for that. So the hooks call this copy. It also stays when npm removes its own copy. With
+/// `dry_run`, this only returns the path.
 fn stable_binary(dry_run: bool) -> Result<PathBuf> {
     let to = config::home().join("bin").join(if cfg!(windows) { "agentboard.exe" } else { "agentboard" });
     let me = std::env::current_exe()?;
@@ -1229,13 +1253,13 @@ fn stable_binary(dry_run: bool) -> Result<PathBuf> {
     let put = || {
         std::fs::copy(&me, &tmp)?;
         if cfg!(windows) && to.exists() {
-            // Windows can't replace a running program, but it can move it aside.
+            // Windows can't replace a program that runs, but it can rename it.
             std::fs::rename(&to, &aside).ok();
         }
         std::fs::rename(&tmp, &to)
     };
     if let Err(e) = put() {
-        std::fs::remove_file(&tmp).ok(); // a full disk must not fill up with half copies
+        std::fs::remove_file(&tmp).ok(); // remove an incomplete copy, because the disk can be full
         if !to.exists() {
             std::fs::rename(&aside, &to).ok();
         }
@@ -1245,7 +1269,8 @@ fn stable_binary(dry_run: bool) -> Result<PathBuf> {
     Ok(to)
 }
 
-/// The agents' copy follows the newest version anyone runs here, so `npx` alone keeps it current.
+/// Update the copy that the hooks use, if this program is newer. So the first run of a new version, for
+/// example with `npx`, also updates the hooks.
 fn refresh_copy() {
     let copy = std::fs::read_to_string(config::home().join("bin").join("version")).unwrap_or_default();
     if !copy.is_empty() && version(env!("CARGO_PKG_VERSION")) > version(&copy) {
@@ -1253,7 +1278,7 @@ fn refresh_copy() {
     }
 }
 
-/// 0.2.0-rc.1 comes before 0.2.0.
+/// Turn a version into a value that sorts in the right order. 0.2.0-rc.1 comes before 0.2.0.
 fn version(v: &str) -> (Vec<u32>, bool, u32) {
     let (numbers, pre) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
     let last = pre.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -1272,7 +1297,7 @@ fn setup(p: &Paint, ids: &[String], undo: bool, dry_run: bool) -> Result<i32> {
         println!("Anything else that speaks MCP can run: npx @petroud/agentboard mcp");
         return Ok(1);
     }
-    Client::open_as(Kind::Human, Duration::from_secs(20))?; // creates the board on the first run
+    Client::open_as(Kind::Human, Duration::from_secs(20))?; // this creates the board if there is none
     let options = agents::Options::new(stable_binary(dry_run || undo)?, dry_run);
     let mut code = 0;
     for id in &ids {
@@ -1302,6 +1327,7 @@ fn setup(p: &Paint, ids: &[String], undo: bool, dry_run: bool) -> Result<i32> {
     Ok(code)
 }
 
+/// Wait up to five seconds until a new server in the background answers.
 fn wait_for_server() -> Result<()> {
     for _ in 0..50 {
         if server::running() {
@@ -1312,6 +1338,7 @@ fn wait_for_server() -> Result<()> {
     bail!("the server did not start; see {}", config::home().join("agentboard.log").display())
 }
 
+/// `agentboard up --detach`: start the server in the background.
 fn up_detached(p: &Paint, port: u16) -> Result<i32> {
     if server::running() {
         println!("Already up. agentboard open shows it.");
@@ -1324,6 +1351,7 @@ fn up_detached(p: &Paint, port: u16) -> Result<i32> {
     Ok(0)
 }
 
+/// Open a link in the browser. If there is no browser, for example over ssh, print the link.
 pub fn open_browser(link: &str) {
     let cmd: &[&str] = if cfg!(target_os = "macos") {
         &["open"]
@@ -1346,6 +1374,8 @@ pub fn open_browser(link: &str) {
     }
 }
 
+/// Check the board, the agents on this machine and the chat channels, and print how to fix each problem.
+/// Returns 1 if there is a problem.
 fn doctor(p: &Paint) -> Result<i32> {
     let mut bad = 0;
     let mut line = |ok: bool, what: &str, fix: &str| {

@@ -1,4 +1,7 @@
-//! Agent Board: one board for coding agents and people. See README.md and docs/.
+//! Agent Board: one board for coding agents and people.
+//!
+//! docs/architecture.md explains the parts. In the code, start with `Board::call` in `src/core/ops.rs`. The
+//! CLI, the web API, MCP, the hooks and chat sync are thin layers around it.
 
 mod agents;
 mod cli;
@@ -13,7 +16,8 @@ mod render;
 mod server;
 
 fn main() {
-    // `agentboard log | head` should end quietly, not with a panic about a closed pipe.
+    // `println!` panics if the reader of a pipe stops early, as in `agentboard log | head`. In that case, end
+    // without an error.
     #[cfg(unix)]
     let default = std::panic::take_hook();
     #[cfg(unix)]

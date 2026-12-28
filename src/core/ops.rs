@@ -1,4 +1,7 @@
-//! The operations of docs/api.md: who may call them, and claims.
+//! The operations of docs/api.md.
+//!
+//! [`Board::call`] checks what the caller may do and then runs the operation. The code for claims, reviews
+//! and sessions is in this file. The rest is in the files next to it.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -10,7 +13,7 @@ use super::{
     messages, not_found, now, setup, text, view,
 };
 
-/// Only a person may do these: an agent's credential gets `forbidden`.
+/// Only a person may use these. An agent gets `forbidden`, even if it works for an owner.
 pub const HUMAN: &[&str] = &[
     "approve",
     "project.save",
@@ -37,13 +40,16 @@ pub const HUMAN: &[&str] = &[
     "link.code",
     "link.remove",
 ];
+/// Only a person who is an owner may use these.
 const OWNER: &[&str] = &["person.remove", "connector.save", "connector.remove"];
-/// Live sessions per person.
+/// The most open sessions that one person can have. See [`end_forgotten`].
 const MAX_SESSIONS: i64 = 100;
 
+/// A text parameter. Empty if it is missing.
 pub fn str_of<'a>(p: &'a Value, name: &str) -> &'a str {
     p[name].as_str().unwrap_or("")
 }
+/// A text parameter that the caller must give.
 pub fn need<'a>(p: &'a Value, name: &str) -> OpResult<&'a str> {
     match p[name].as_str() {
         Some(s) if !s.trim().is_empty() => Ok(s),
@@ -58,6 +64,8 @@ fn limit(p: &Value, default: i64) -> i64 {
 }
 
 impl Board {
+    /// Run one operation. This checks the caller and then does the work in one transaction, so an operation
+    /// happens completely or not at all.
     pub fn call(&self, a: &Actor, op: &str, p: Value) -> OpResult {
         if !p.is_object() && !p.is_null() {
             return Err(invalid("the parameters are a JSON object"));
@@ -93,6 +101,7 @@ impl Board {
         let url = self.public_url();
         self.op_tx(|c| {
             if a.kind == Kind::Agent {
+                // An idle session that waits for messages is live, but it does not work on its claims.
                 let idle = matches!(op, "session.wait" | "session.waiting") || p["idle"] == true;
                 touch(c, a, !idle)?;
             }
@@ -165,6 +174,7 @@ fn task_of(p: &Value) -> OpResult<(String, String)> {
     Ok((text::repo(need(p, "repo")?)?, text::task(need(p, "task")?)?))
 }
 
+/// The active claim on a task, if there is one.
 pub fn active(c: &Connection, repo: &str, task: &str) -> OpResult<Option<i64>> {
     Ok(c.prepare_cached(
         "SELECT id FROM claims WHERE repo = ?1 COLLATE NOCASE AND task = ?2 COLLATE NOCASE AND status = 'active'",
@@ -173,6 +183,7 @@ pub fn active(c: &Connection, repo: &str, task: &str) -> OpResult<Option<i64>> {
     .optional()?)
 }
 
+/// Everything that the first screen of the web UI shows, in one call.
 fn status(c: &Connection, a: &Actor, project: Option<&str>) -> OpResult {
     Ok(json!({"claims": view::claims(c, project, "active", 200)?, "people": view::people(c)?,
         "projects": view::projects(c)?, "waiting": messages::waiting(c, a, project)?,
@@ -181,6 +192,8 @@ fn status(c: &Connection, a: &Actor, project: Option<&str>) -> OpResult {
 
 // --- Sessions ---------------------------------------------------------------------------
 
+/// Start a session. If the board knows it already, for example after a restart of the agent, this continues
+/// it.
 fn session_start(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let Some(id) = &a.session else { return Err(invalid("a session needs an id")) };
     let repo = p["repo"].as_str().and_then(|r| text::repo(r).ok());
@@ -205,14 +218,15 @@ fn session_start(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     Ok(json!({"id": id, "project": project, "repo": repo}))
 }
 
-/// `None` for a session the board has never seen.
+/// Whether a session is open. `None` if the board does not know the session.
 fn is_live(c: &Connection, id: &str) -> OpResult<Option<bool>> {
     Ok(c.prepare_cached("SELECT ended IS NULL FROM sessions WHERE id = ?1")?
         .query_row([id], |r| r.get(0))
         .optional()?)
 }
 
-/// After a session starts or comes back. Nobody runs this many: the oldest are forgotten ones.
+/// End the oldest sessions of a person if more than `MAX_SESSIONS` are open. Nobody runs that many at once,
+/// so these sessions stopped without a message to us. The caller's own session stays open.
 fn end_forgotten(c: &Connection, a: &Actor) -> OpResult<()> {
     c.execute(
         "UPDATE sessions SET ended = ?1 WHERE person = ?2 AND ended IS NULL AND id NOT IN
@@ -223,9 +237,10 @@ fn end_forgotten(c: &Connection, a: &Actor) -> OpResult<()> {
     Ok(())
 }
 
+/// Record that a session is alive. `active` means that it works again.
 fn session_beat(c: &Connection, a: &Actor, active: bool) -> OpResult {
     let live = is_live(c, a.session.as_deref().unwrap_or(""))?;
-    // Back at work: whoever was waiting on behalf of the idle session can stop.
+    // A session that works needs no waiter. A new number tells the old waiter to stop.
     let n = c.execute(
         "UPDATE sessions SET seen = ?1, ended = NULL, waiter = waiter + ?2 WHERE id = ?3 AND person = ?4",
         params![now(), active, a.session, a.person],
@@ -239,13 +254,16 @@ fn session_beat(c: &Connection, a: &Actor, active: bool) -> OpResult {
     Ok(json!({}))
 }
 
-/// One waiter per idle session: the newest takes over from any older one.
+/// Start to wait for messages for an idle session. The waiter gets a number, and only the newest number
+/// counts. So each session has one waiter.
 fn session_wait(c: &Connection, a: &Actor) -> OpResult {
     session_beat(c, a, true)?;
     let turn: i64 = c.query_row("SELECT waiter FROM sessions WHERE id = ?1", [&a.session], |r| r.get(0))?;
     Ok(json!({"turn": turn}))
 }
 
+/// Must the waiter with this number continue? The answer is no if there is a newer waiter or the session
+/// ended.
 fn session_waiting(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let now_at: Option<(i64, bool)> = c
         .query_row("SELECT waiter, ended IS NOT NULL FROM sessions WHERE id = ?1", [&a.session], |r| {
@@ -268,8 +286,8 @@ fn session_end(c: &Connection, a: &Actor) -> OpResult {
     Ok(json!({}))
 }
 
-/// Any call from a session is a sign of life, and work also keeps the claims it holds fresh.
-/// Listening while idle isn't work.
+/// Any call from a session shows that it is alive. If the session works, this also keeps its claims from
+/// becoming stale. Agents call often, so we write this at most every 20 seconds.
 fn touch(c: &Connection, a: &Actor, working: bool) -> OpResult<()> {
     let Some(id) = &a.session else { return Ok(()) };
     let owner: Option<String> =
@@ -288,6 +306,7 @@ fn touch(c: &Connection, a: &Actor, working: bool) -> OpResult<()> {
     Ok(())
 }
 
+/// Whether a session is live. An open session that was silent for `LIVE_SECS` is not.
 pub fn session_live(c: &Connection, id: &str) -> OpResult<bool> {
     Ok(c.prepare_cached("SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND ended IS NULL AND seen > ?2)")?
         .query_row(params![id, now() - LIVE_SECS], |r| r.get(0))?)
@@ -295,6 +314,7 @@ pub fn session_live(c: &Connection, id: &str) -> OpResult<bool> {
 
 // --- Claims -----------------------------------------------------------------------------
 
+/// What the operations need to know about a claim.
 struct Held {
     id: i64,
     person: String,
@@ -319,6 +339,7 @@ fn held(c: &Connection, id: i64) -> OpResult<Held> {
     })?)
 }
 
+/// The caller in words, such as "ada's claude".
 fn who(a: &Actor) -> String {
     match (a.kind, &a.agent) {
         (Kind::Agent, Some(agent)) => format!("{}'s {agent}", a.person),
@@ -327,14 +348,19 @@ fn who(a: &Actor) -> String {
     }
 }
 
+/// The answer of the claim operations: the claim as it is now, and the warnings of the house rules.
 fn with_warnings(c: &Connection, id: i64, warnings: Vec<String>) -> OpResult {
     Ok(json!({"claim": view::claim(c, id)?, "warnings": warnings}))
 }
 
+/// Take a task. If the task already has a holder, the error is `taken`, unless the caller asks for a
+/// takeover. A person may take over any task. An agent may take over a claim of its own session, a stale
+/// claim, or a claim of the same person that no live session holds.
 fn claim(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let (repo, task) = task_of(p)?;
     let key = text::key(&repo, &task);
-    // One line: it is printed in lists that agents read, next to the board's own words.
+    // Keep this on one line, because agents read it in lists. A second line could look like the board's own
+    // words.
     let what = text::line(need(p, "what")?, 500);
     let plain = text::line(str_of(p, "plain"), 200);
     text::no_secrets(&what)?;
@@ -388,6 +414,8 @@ fn claim(c: &Connection, a: &Actor, p: &Value) -> OpResult {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, nullif(?8, ''), ?9, ?9)",
         params![repo, task, project, a.person, a.agent, a.session, what, plain, now()],
     );
+    // The check above and this insert are in one transaction, so this error should not happen. The unique
+    // index guarantees one holder even if this code has a bug.
     if let Err(rusqlite::Error::SqliteFailure(e, _)) = &inserted
         && e.code == rusqlite::ErrorCode::ConstraintViolation
     {
@@ -431,7 +459,8 @@ fn claim(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     with_warnings(c, id, warnings)
 }
 
-/// A line in the claim's thread. `finished`: the thread's first post changes too.
+/// Add an update to the thread of a claim. `finished` means that the claim ended. Then chat sync also updates
+/// its first post in chat.
 fn note(c: &Connection, a: &Actor, claim: &Held, subject: &str, finished: bool) -> OpResult<()> {
     let Some(thread) = claim.thread else { return Ok(()) };
     let (subject, body, details) = text::split_message(subject);
@@ -457,6 +486,7 @@ fn note(c: &Connection, a: &Actor, claim: &Held, subject: &str, finished: bool) 
     Ok(())
 }
 
+/// The claim on a task, if the caller's person holds it. Any session of that person may work on it.
 fn mine(c: &Connection, a: &Actor, repo: &str, task: &str) -> OpResult<Held> {
     let key = text::key(repo, task);
     let id = active(c, repo, task)?.ok_or_else(|| not_found(format!("nobody holds {key}: claim it first")))?;
@@ -474,7 +504,7 @@ fn progress(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let h = mine(c, a, &repo, &task)?;
     let check = Check { event: "progress", project: h.project.as_deref(), key: &h.key, claim: Some(h.id), text: &text };
     let warnings = rules::gate(c, a, &check)?;
-    // Progress from another session of the same person moves the task to that session.
+    // If another session of the same person reports progress, the claim moves to that session.
     c.execute(
         "UPDATE claims SET updated = ?1, note = ?2, session = coalesce(?3, session), agent = coalesce(?4, agent) WHERE id = ?5",
         params![now(), text::line(&text, 300), a.session, a.agent, h.id],
@@ -495,6 +525,7 @@ fn progress(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     with_warnings(c, h.id, warnings)
 }
 
+/// End a claim as `done` or `released`. With `force`, a person may release the claim of another person.
 fn finish(c: &Connection, a: &Actor, p: &Value, status: &str) -> OpResult {
     let (repo, task) = task_of(p)?;
     let done = status == "done";
@@ -524,6 +555,7 @@ fn finish(c: &Connection, a: &Actor, p: &Value, status: &str) -> OpResult {
     with_warnings(c, id, warnings)
 }
 
+/// Record a verdict on a claimed task. `kind` is `review` or `approval`. Only a person can give an approval.
 fn review(c: &Connection, a: &Actor, p: &Value, kind: &str) -> OpResult {
     let (repo, task) = task_of(p)?;
     let key = text::key(&repo, &task);
@@ -537,8 +569,9 @@ fn review(c: &Connection, a: &Actor, p: &Value, kind: &str) -> OpResult {
     text::no_secrets(&text)?;
     let id = active(c, &repo, &task)?.ok_or_else(|| not_found(format!("nobody holds {key}")))?;
     let h = held(c, id)?;
-    // An author can't review their own work. Another session of the same person can: that is
-    // how one person running several agents gets a second pair of eyes.
+    // The session that holds a task can't review it. Another session of the same person can, so one person
+    // with several agents can still get a second opinion. A person may approve the work of their own agents,
+    // and also a task that they hold themselves.
     let claimed_by: Option<String> = c.query_row("SELECT agent FROM claims WHERE id = ?1", [id], |r| r.get(0))?;
     let own = h.person == a.person
         && match a.kind {
@@ -560,7 +593,7 @@ fn review(c: &Connection, a: &Actor, p: &Value, kind: &str) -> OpResult {
     };
     let line = if text.is_empty() { head.to_string() } else { format!("{head}: {text}") };
     let (subject, body, details) = text::split_message(&line);
-    // Unlike other updates this one is for the agent that holds the task.
+    // Other updates are for people. This one goes to the session that holds the task.
     let message = post(
         c,
         a,

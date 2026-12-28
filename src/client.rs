@@ -1,5 +1,5 @@
-//! How the CLI, hooks and the stdio MCP server reach the board: directly when it is on
-//! this machine, over HTTP when this machine has joined a hub.
+//! How the CLI, the hooks and the stdio MCP server reach the board. If the board is on this machine, they
+//! open it directly. If this machine joined a hub, they use HTTP.
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -11,19 +11,21 @@ use serde_json::{Value, json};
 use crate::config::{self, Config, Hub};
 use crate::core::{Actor, Board, Kind, OpError, OpResult};
 
+/// Where the board is.
 pub enum Target {
     Local(Arc<Board>),
     Hub(Hub, ureq::Agent),
 }
 
+/// A board, and who is calling it.
 pub struct Client {
     pub target: Target,
     pub actor: Actor,
 }
 
 impl Client {
-    /// The board this machine uses, as whoever is calling: an agent when a coding agent
-    /// runs the command, otherwise the person at the terminal.
+    /// The board that this machine uses. The caller is an agent if a coding agent runs the command. Otherwise
+    /// it is the person at the terminal.
     pub fn open() -> Result<Client> {
         let session = crate::agents::session_from_env();
         let kind = if session.is_some() || std::env::var_os("AGENTBOARD_AGENT").is_some() {
@@ -31,7 +33,7 @@ impl Client {
         } else if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
             Kind::Human
         } else {
-            Kind::Agent // a script or an agent we don't know: never assume a person
+            Kind::Agent // this can be a script or an unknown agent, so don't treat it as a person
         };
         let mut c = Client::open_as(kind, Duration::from_secs(20))?;
         if let Some((agent, id)) = session {
@@ -43,6 +45,8 @@ impl Client {
         Ok(c)
     }
 
+    /// The same for a known kind of caller. `timeout` applies only to a hub. On a machine without a hub, the
+    /// first call creates the local board and makes the person who is logged in its owner.
     pub fn open_as(kind: Kind, timeout: Duration) -> Result<Client> {
         let config = Config::load()?;
         if let Some(hub) = config.hub {
@@ -61,7 +65,8 @@ impl Client {
             None => {
                 let me = config::os_person();
                 board.found(&me, &me)?;
-                // The first one here owns a local board, whatever they are called today.
+                // Save the person. The login name can be different later (sudo, a container), but the person
+                // on a local board must stay the same.
                 board.meta("local_person").unwrap_or_else(|| {
                     board.set_meta("local_person", &me).ok();
                     me
@@ -71,6 +76,7 @@ impl Client {
         Ok(Client { target: Target::Local(Arc::new(board)), actor: Actor::new(&person, kind, "cli") })
     }
 
+    /// The board itself, if it is on this machine.
     pub fn local(&self) -> Option<&Arc<Board>> {
         match &self.target {
             Target::Local(b) => Some(b),
@@ -78,11 +84,14 @@ impl Client {
         }
     }
 
+    /// Run an operation of docs/api.md. If we can't reach the hub, the error has the code `offline`. The
+    /// board itself never uses that code.
     pub fn call(&self, op: &str, params: Value) -> OpResult {
         match &self.target {
             Target::Local(board) => board.call(&self.actor, op, params),
             Target::Hub(hub, http) => {
-                // A machine that was given only an agent's key has no key for the person.
+                // If this machine has only an agent's key, every call comes from the agent, even if a person
+                // types the command.
                 let person = self.actor.kind == Kind::Human && !hub.human_token.is_empty();
                 let token = if person { &hub.human_token } else { &hub.agent_token };
                 let mut req = http
@@ -111,6 +120,8 @@ impl Client {
     }
 }
 
+/// Turn the error of a hub into our own type. Codes are fixed strings in this program. If a newer hub sends a
+/// code that we don't know, it becomes `internal`.
 fn remote_error(e: &Value) -> OpError {
     const CODES: &[&str] =
         &["unauthorized", "forbidden", "not_found", "taken", "blocked", "invalid", "chat", "internal"];
@@ -128,7 +139,7 @@ fn plain_http() -> ureq::Agent {
         .into()
 }
 
-/// Join a hub with an invite code; returns what the hub said (person and tokens).
+/// Join a hub with an invite code. Returns the hub's answer: the new person and their two keys.
 pub fn join(url: &str, code: &str, handle: &str, name: &str) -> Result<Value> {
     let mut res = plain_http()
         .post(format!("{url}/api/join"))
@@ -137,8 +148,9 @@ pub fn join(url: &str, code: &str, handle: &str, name: &str) -> Result<Value> {
     if body["ok"] == true { Ok(body["data"].clone()) } else { Err(remote_error(&body["error"]).into()) }
 }
 
-/// Use a key someone already has, on another machine. A person's key also gets this machine a
-/// key of its own for their agents; an agent's key is all there is. Returns the person's handle.
+/// Connect another machine with a key that the person already has. With a person's key, the machine also gets
+/// a new key for their agents. With an agent's key, it gets nothing else. Returns the person's handle and the
+/// part to save in the config.
 pub fn sign_in(url: &str, key: &str) -> Result<(String, Hub)> {
     let http = plain_http();
     let bearer = format!("Bearer {key}");

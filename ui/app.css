@@ -1,4 +1,10 @@
-/* Agent Board. Quiet neutrals and one purple; amber is only ever something that waits for you. */
+/*
+ * The style of the web UI. The colours are grey and one purple. Amber always means that something waits for the
+ * person, and red means that it is urgent.
+ *
+ * Each colour is a `light-dark()` pair, so the page follows the system. `data-theme` on the root element overrides
+ * that. The rules are in the order of the page: controls, shell, then one part per view.
+ */
 @font-face { font-family: "Commissioner"; src: url("./fonts-commissioner-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 @font-face { font-family: "Commissioner"; src: url("./fonts-commissioner-latin-ext.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+100-130, U+134-151, U+154-24F, U+259, U+300-304, U+308-309, U+323, U+1E00-1EFF, U+20A0-20AB, U+20AD-20C0, U+2113; }
 @font-face { font-family: "Commissioner"; src: url("./fonts-commissioner-greek.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+370-3FF; }
@@ -30,7 +36,7 @@
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
 
-/* people only: eight tints of the same strength */
+/* The colours of people's initials. `avatar` in lib.js chooses one of them for each person. */
 .hue-0 { --hue: light-dark(oklch(.48 .1 28), oklch(.84 .075 28)); --tint: light-dark(oklch(.93 .035 28), oklch(.33 .045 28)); }
 .hue-1 { --hue: light-dark(oklch(.48 .1 55), oklch(.84 .075 55)); --tint: light-dark(oklch(.93 .035 55), oklch(.33 .045 55)); }
 .hue-2 { --hue: light-dark(oklch(.48 .1 85), oklch(.84 .075 85)); --tint: light-dark(oklch(.93 .035 85), oklch(.33 .045 85)); }
@@ -108,7 +114,7 @@ form.row > .btn { align-self: start; margin-top: 24.5px; justify-self: start; }
 .tabs button { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 11px; border: 0; border-radius: 6px; background: none; font-size: 13px; font-weight: 550; color: var(--muted); }
 .tabs button:hover { color: var(--ink); }
 .tabs button[aria-pressed=true] { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px var(--shadow); }
-/* A few more actions, behind one button. */
+/* A button that opens a list of actions. */
 .menu { position: relative; }
 .menu > summary { list-style: none; font-weight: 600; color: var(--ink); font-size: 13.5px; padding: 6px 12px; }
 .menu > summary::-webkit-details-marker { display: none; }
@@ -124,7 +130,7 @@ form.row > .btn { align-self: start; margin-top: 24.5px; justify-self: start; }
 .avatar .mark { width: 58%; height: 58%; }
 .who-inline { white-space: nowrap; font-weight: 600; color: var(--ink); }
 .who-inline .mark { margin-right: 5px; }
-/* One badge for everything: a task, a repo, a role, a state. Amber waits for you, red is urgent. */
+/* The tag for a task, a repo, a role or a state. */
 .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 550; line-height: 1.4; padding: 1.5px 7px; border-radius: 6px; background: var(--sunk); color: var(--muted); text-decoration: none; max-width: 100%; overflow-wrap: anywhere; }
 a.tag:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .tag .icon { width: 13px; height: 13px; stroke-width: 2.2; }
@@ -193,7 +199,7 @@ main { min-width: 0; }
 .ticket.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .ticket:has(.cover:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ticket .cover:focus-visible { outline: none; }
-/* punched notches at both ends of the tear line */
+/* Two round notches, so that the ticket looks as if one could tear off its stub. */
 .ticket::before, .ticket::after { content: ""; position: absolute; left: calc(var(--stub) - 6px); width: 12px; height: 6px; background: var(--paper); border: 1px solid; border-color: inherit; z-index: 1; }
 .ticket::before { top: -1px; border-radius: 0 0 6px 6px; border-top-color: var(--paper); }
 .ticket::after { bottom: -1px; border-radius: 6px 6px 0 0; border-bottom-color: var(--paper); }
@@ -254,7 +260,7 @@ main { min-width: 0; }
 .copy pre code { overflow-wrap: anywhere; }
 .copy .btn { margin-top: 5px; }
 
-/* ---- the opened ticket: beside the board when there is room, over it when there isn't ---- */
+/* ---- the opened ticket: beside the board on a wide screen, over it on a narrow one ---- */
 .drawer-wrap { position: fixed; inset: 0; z-index: 40; display: flex; justify-content: flex-end; }
 .scrim { position: absolute; inset: 0; background: rgb(14 13 18 / .45); animation: fade .2s; }
 .drawer { position: relative; width: min(560px, 100%); height: 100%; display: flex; flex-direction: column; background: var(--card); border-left: 1px solid var(--line); }
@@ -314,7 +320,7 @@ details > .md code, details > .md pre { background: var(--card); }
 .mirror { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); border: 0; padding: 0; background: none; }
 .mirror .icon, .mirror .mark { width: 13px; height: 13px; }
 .mirror.failed { color: var(--danger); font-weight: 600; }
-/* what happened to the task, between what was said */
+/* A change of the task, as a line between the messages. */
 .happened { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 10px; font-size: 13.5px; color: var(--muted); }
 .happened > .avatar { width: 22px; height: 22px; font-size: 11px; justify-self: center; background: none; }
 .happened strong { color: var(--ink); font-weight: 600; }
@@ -497,7 +503,7 @@ kbd { font-size: 11.5px; padding: 2px 7px; border: 1px solid var(--edge); border
 .stamp.done.slam { position: absolute; left: 50%; top: 50%; translate: -50% -50%; z-index: 3; font-size: 19px; padding: 7px 13px; color: var(--accent); background: var(--card); rotate: -5deg; animation: slam .22s ease-in; }
 .msg.fresh .msg-main { animation: rise .35s; }
 
-/* ---- narrower ---- */
+/* ---- small screens ---- */
 @media (max-width: 760px) {
   body { font-size: 15px; }
   input:not([type=checkbox]), select, textarea { font-size: 16px; }

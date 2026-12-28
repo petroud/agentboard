@@ -1,3 +1,4 @@
+// Tests of the npm launcher (bin/agentboard.js) with a fake release from release.js.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';

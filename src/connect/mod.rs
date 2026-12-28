@@ -1,7 +1,11 @@
-//! Chat connectors: Slack and Discord channels mirrored both ways with the board.
+//! Chat connectors. They mirror messages between the board and channels in Slack or Discord, in both
+//! directions.
 //!
-//! A connector only talks to its service. [`sync`] decides what to post, edit or react to,
-//! and turns what people type in a synced channel into board messages.
+//! A connector only talks to its service. [`sync`] decides what to post, edit or react to. It also makes
+//! board messages from what people type in a synced channel.
+//!
+//! In these files, a "message" is on the board and a "post" is its counterpart in chat. An "external id"
+//! is the service's own id for a post, a channel or an account.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,11 +21,12 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 
-/// A message rendered for people in chat. Connectors turn it into their own markup.
-/// Empty parts are left out.
+/// What a post says, in a form that fits every service. Each connector writes it in the markup of its
+/// service and leaves out the empty parts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Card {
-    /// Board message id, shown small so people can refer to it. 0: not a board message.
+    /// The id of the board message. The post shows it, so that people can refer to it. 0 means that this
+    /// is no board message.
     pub id: i64,
     /// "❓ Ada's Claude asks Bob" (plain text).
     pub headline: String,
@@ -39,23 +44,24 @@ pub struct Card {
     pub url: Option<String>,
     /// What the thread is about: the subject of its first message. Discord names threads.
     pub thread_title: String,
-    /// An earlier attempt may have gone through without us hearing back: look for it, or
-    /// let the service drop the duplicate, before posting again.
+    /// We tried to post this before and don't know if it worked. The connector must prevent a second copy:
+    /// it looks for the first one, or lets the service drop the duplicate.
     pub retry: bool,
 }
 
 impl Card {
-    /// A short line from the board itself, such as a hint or a ping.
+    /// A short text from the board itself, such as a hint or a ping.
     pub fn notice(text: impl Into<String>, mentions: Vec<String>) -> Card {
         Card { body: text.into(), mentions, ..Card::default() }
     }
 }
 
+/// The emoji that the bot adds to a person's post, to show what happened to it on the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reaction {
-    /// An agent or a person has read it.
+    /// Somebody else read it: 👀.
     Seen,
-    /// It was answered, or the task is done.
+    /// Somebody answered it, or the board accepted the link code in it: ✅.
     Done,
 }
 
@@ -63,42 +69,47 @@ pub enum Reaction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inbound {
     pub external_id: String,
-    /// External id of the thread's first message, or of the message it replies to;
-    /// `None` for a top-level post.
+    /// The external id of the first post in its thread, or of the post that it replies to. `None` for a
+    /// post in the channel itself.
     pub thread: Option<String>,
     pub user: String,
     pub user_name: String,
-    /// Plain text or Markdown, with the service's own markup undone.
+    /// Plain text or Markdown. The connector translated the markup of the service.
     pub text: String,
     /// External ids of the accounts it mentions.
     pub mentions: Vec<String>,
     pub ts: i64,
 }
 
+/// A channel that a person can choose to sync.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteChannel {
     pub external: String,
     pub name: String,
 }
 
+/// What [`sync`] needs from a chat service.
 pub trait Connector: Send + Sync {
     fn kind(&self) -> &'static str;
-    /// Check the token; returns the account to show, e.g. "Agent Board @ Acme".
+    /// Check the token. Returns the name of the bot and its workspace, such as "Agent Board @ Acme".
     fn verify(&self) -> Result<String>;
     /// Channels the bot can read and post in.
     fn channels(&self) -> Result<Vec<RemoteChannel>>;
-    /// Post, in `thread` when given; returns the new message's external id.
+    /// Post in the channel, or in `thread` if there is one. Returns the external id of the new post.
     fn post(&self, channel: &str, thread: Option<&str>, card: &Card) -> Result<String>;
+    /// Replace the content of one of our own posts.
     fn edit(&self, channel: &str, external_id: &str, card: &Card) -> Result<()>;
+    /// Add a reaction to a post.
     fn react(&self, channel: &str, external_id: &str, reaction: Reaction) -> Result<()>;
-    /// What people posted since `cursor`, oldest first, and the cursor to pass next time.
-    /// The cursor is the connector's own JSON; an empty string means "start from now".
-    /// `watch` lists the threads the board has a message in, latest activity first: Slack
-    /// does not say that an old thread has a new reply, so the connector looks into those.
+    /// Returns what people posted since `cursor`, oldest first, and the cursor for the next call. The
+    /// cursor is JSON that only the connector understands. An empty cursor means "start from now".
+    ///
+    /// `watch` lists the threads that hold a board message, latest activity first. Slack does not say when
+    /// an old thread gets a new reply, so its connector has to look into these threads.
     fn poll(&self, channel: &str, cursor: &str, watch: &[String]) -> Result<(Vec<Inbound>, String)>;
 }
 
-/// The connector for a kind; `base` overrides the API address (tests, proxies).
+/// Make the connector for a kind. `base` replaces the address of the API, for tests and proxies.
 pub fn build(kind: &str, token: &str, base: Option<&str>) -> Result<Box<dyn Connector>> {
     match kind {
         "slack" => Ok(Box::new(slack::Slack::new(token, base))),
@@ -107,27 +118,29 @@ pub fn build(kind: &str, token: &str, base: Option<&str>) -> Result<Box<dyn Conn
     }
 }
 
-/// Where a service's API is, when not at its usual address: AGENTBOARD_SLACK_API, AGENTBOARD_DISCORD_API.
+/// The address of the API from AGENTBOARD_SLACK_API or AGENTBOARD_DISCORD_API. `None` means the usual
+/// address.
 pub fn api_base(kind: &str) -> Option<String> {
     std::env::var(format!("AGENTBOARD_{}_API", kind.to_uppercase())).ok().filter(|s| !s.is_empty())
 }
 
-/// Why a chat service did not do what we asked, as far as it matters for what to do next.
+/// Why a chat service did not do what we asked. The cause decides what [`sync`] does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// Too fast: try again after this many seconds. Not a fault, never shown.
+    /// We sent too many requests. Try again after this many seconds. People never see this, because it is
+    /// no fault.
     Wait(u64),
-    /// Unreachable or broken on their side: nothing is lost, it goes out later.
+    /// We can't reach the service, or it has a problem. Nothing is lost: we try again later.
     Down,
-    /// The token is no longer accepted: everything waits for a new one.
+    /// The service does not accept the token. Everything waits for a new one.
     Token,
-    /// This channel is not set up right (bot not invited, permission missing).
+    /// The setup of this channel is wrong. For example, nobody invited the bot, or it lacks a permission.
     Setup,
-    /// This one request was refused; repeating it is unlikely to help.
+    /// The service refused this one request. The same request will probably fail again.
     Refused,
 }
 
-/// An error from a connector: the cause, and a sentence a person can act on.
+/// An error from a connector: the cause, and a sentence that tells a person what to do.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trouble {
     pub cause: Cause,
@@ -141,28 +154,34 @@ impl std::fmt::Display for Trouble {
 }
 impl std::error::Error for Trouble {}
 
+/// Make an error with a cause.
 pub(crate) fn trouble(cause: Cause, text: impl Into<String>) -> anyhow::Error {
     Trouble { cause, text: text.into() }.into()
 }
 
+/// The cause of an error. An error without one, such as a failed read of the database, counts as
+/// [`Cause::Refused`].
 pub(crate) fn cause(e: &anyhow::Error) -> Cause {
     e.downcast_ref::<Trouble>().map_or(Cause::Refused, |t| t.cause)
 }
 
-/// Waits this short are slept through; longer ones are left to the sync engine.
+/// For a pause up to this long, the request sleeps. For a longer one it fails with [`Cause::Wait`], and
+/// the sync engine tries again later.
 const NAP: Duration = Duration::from_millis(1100);
 
-/// HTTP to one chat service: JSON, one token, and a pause per rate-limit bucket that no
-/// caller can get around.
+/// The HTTP client for one chat service. It sends JSON with one token. When the service asks us to slow
+/// down, the client holds back every request that counts toward the same limit.
 pub(crate) struct Http {
     agent: ureq::Agent,
     service: &'static str,
     base: String,
     token: String,
     auth: String,
+    /// Bucket → until when to hold it back.
     paused: Mutex<HashMap<String, Instant>>,
 }
 
+/// An answer that the connector has to judge. The body is `Null` when it is no JSON.
 pub(crate) struct Answer {
     pub status: u16,
     pub body: Value,
@@ -170,7 +189,7 @@ pub(crate) struct Answer {
 
 impl Http {
     pub fn new(service: &'static str, base: &str, token: &str, scheme: &str) -> Http {
-        // Discord turns away clients that don't name themselves in this form.
+        // Discord's rules ask for a user agent of the form "DiscordBot (url, version)".
         let product = if service == "Discord" { "DiscordBot" } else { "agentboard" };
         let version = env!("CARGO_PKG_VERSION");
         let config = ureq::Agent::config_builder()
@@ -188,8 +207,8 @@ impl Http {
         }
     }
 
-    /// One request. `bucket` names what the service counts together for rate limits.
-    /// Any answer below 500 other than 429 is returned for the connector to judge.
+    /// Send one request. The service counts all requests with the same `bucket` toward one rate limit.
+    /// This handles 429 and every status from 500. The connector judges all other answers.
     pub fn call(
         &self,
         bucket: &str,
@@ -219,7 +238,7 @@ impl Http {
         let text = answer.body_mut().read_to_string().unwrap_or_default();
         let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 429 {
-            // Discord's body has the exact figure, its header a rounded one.
+            // Discord gives the exact time in the body and a rounded one in the header.
             let secs = body["retry_after"].as_f64().or(retry).unwrap_or(30.0);
             let everything = body["global"].as_bool().unwrap_or(false);
             return Err(self.pause(if everything { "" } else { bucket }, secs));
@@ -235,7 +254,7 @@ impl Http {
         Ok(Answer { status, body })
     }
 
-    /// Hold a bucket back ("" is all of them); returns the error that says so.
+    /// Hold back a bucket, or all of them if it is "". Returns the error for the caller.
     pub fn pause(&self, bucket: &str, secs: f64) -> anyhow::Error {
         let secs = secs.clamp(0.05, 3600.0);
         let until = Instant::now() + Duration::from_secs_f64(secs);
@@ -243,6 +262,7 @@ impl Http {
         trouble(Cause::Wait(secs.ceil() as u64), format!("{} asked us to slow down", self.service))
     }
 
+    /// Wait for the end of a pause, if it is short. See [`NAP`].
     fn wait_turn(&self, bucket: &str) -> Result<()> {
         let left = {
             let mut paused = self.paused.lock().unwrap();
@@ -263,19 +283,19 @@ impl Http {
         }
     }
 
-    /// Errors are stored and shown: the token must never be in one.
+    /// Remove the token from a text. The board stores errors and shows them to people.
     pub fn scrub(&self, text: &str) -> String {
         if self.token.len() < 6 { text.to_string() } else { text.replace(&self.token, "[token]") }
     }
 }
 
-/// Cut `text` to `max` units as `size` counts them, at a line break when there is one, and
-/// close a code block the cut left open. Says whether anything was cut.
+/// Cut `text` to a length of `max`, where `size` gives the length of each character. This cuts at a line
+/// break if there is one in the second half, and closes an open code block. The flag tells if it cut.
 pub(crate) fn cut(text: &str, max: usize, size: impl Fn(char) -> usize) -> (String, bool) {
     if text.chars().map(&size).sum::<usize>() <= max {
         return (text.to_string(), false);
     }
-    let room = max.saturating_sub(4); // "\n```"
+    let room = max.saturating_sub(4); // for the closing "\n```"
     let (mut used, mut end) = (0, 0);
     for (i, c) in text.char_indices() {
         used += size(c);

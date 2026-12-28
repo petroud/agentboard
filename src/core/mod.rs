@@ -1,5 +1,8 @@
-//! The board: one SQLite file and the operations on it. Every part of Agent Board (CLI, web UI,
-//! MCP, hooks, chat sync) changes the board only through [`Board::call`].
+//! The board: one SQLite file and the operations on it.
+//!
+//! Every action of a person or an agent goes through [`Board::call`] in `ops.rs`. This is the same for the
+//! CLI, the web UI, MCP, the hooks and chat. The server and chat sync also store records of their own, such
+//! as which chat post belongs to which message. They use [`Board::tx`] and [`Board::set_meta`] for that.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -21,13 +24,14 @@ pub use setup::web_url;
 const SCHEMA: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 1;
 
-/// A claim with no sign of life for this long is shown as stale.
+/// A claim is stale after this many seconds without a sign of life. Then any agent may take it over.
 pub const STALE_SECS: i64 = 6 * 3600;
-/// A session counts as live this long after its last hook, call or heartbeat.
+/// A session is live until this many seconds after its last hook, call or heartbeat.
 pub const LIVE_SECS: i64 = 3600;
-/// An unread question is pinged in chat after this long.
+/// Chat sync pings the person about a question that nobody read for this many seconds.
 pub const ESCALATE_SECS: i64 = 15 * 60;
 
+/// Who acts: a person, a coding agent, or the board itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Human,
@@ -43,6 +47,7 @@ impl Kind {
             Kind::System => "system",
         }
     }
+    /// Read a kind. An unknown one counts as an agent, because an agent has the fewest rights.
     pub fn parse(s: &str) -> Kind {
         match s {
             "human" => Kind::Human,
@@ -52,14 +57,17 @@ impl Kind {
     }
 }
 
-/// Who is calling. `person` and `kind` come from a credential or the operating system,
-/// never from what a message says.
+/// Who calls an operation. `person` and `kind` come from a key, a linked chat account or the login on this
+/// machine. They never come from the text of a message.
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub person: String,
     pub kind: Kind,
+    /// The agent session, if the call comes from one.
     pub session: Option<String>,
+    /// Which agent, such as `claude`. The agent says this itself, so no permission depends on it.
     pub agent: Option<String>,
+    /// Where the call came from, such as `cli`, `ui` or `slack`. This is only for display.
     pub via: String,
     pub origin: Option<Origin>,
 }
@@ -70,7 +78,7 @@ impl Actor {
     }
 }
 
-/// The chat post a message came from, so that it isn't posted back there.
+/// The chat post that a message came from. Chat sync must not post the message there again.
 #[derive(Debug, Clone)]
 pub struct Origin {
     pub channel: i64,
@@ -78,6 +86,8 @@ pub struct Origin {
     pub external_thread: Option<String>,
 }
 
+/// Why the board refused an operation. docs/api.md lists the codes. `message` is for the person or agent that
+/// called. For some codes, `data` has more, such as the claim on a task that is taken.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpError {
     pub code: &'static str,
@@ -110,6 +120,7 @@ impl From<rusqlite::Error> for OpError {
         OpError::new("internal", format!("the board's database said: {e}"))
     }
 }
+/// Get the `OpError` back out of an `anyhow` error. Any other error becomes `internal`.
 impl From<anyhow::Error> for OpError {
     fn from(e: anyhow::Error) -> OpError {
         match e.downcast::<OpError>() {
@@ -148,13 +159,17 @@ pub fn sha256(s: &str) -> String {
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// An open board. It has one connection behind a lock, so the calls in this process run one after the other.
+/// SQLite's own lock does the same between processes.
 pub struct Board {
     conn: Mutex<Connection>,
+    /// The address for links in chat and invites. It is known only while the server runs.
     url: Mutex<Option<String>>,
 }
 
 impl Board {
-    /// Open the board in `dir`, creating or upgrading it as needed.
+    /// Open the board in `dir`. If there is none, create it. There is only one schema version so far, so this
+    /// has no code to upgrade an older board.
     pub fn open(dir: &Path) -> anyhow::Result<Board> {
         if !dir.exists() {
             std::fs::create_dir_all(dir)?;
@@ -163,7 +178,7 @@ impl Board {
         let file = dir.join("board.db");
         let fresh = !file.exists();
         if fresh {
-            // Created with its final mode: SQLite gives the -wal and -shm files the same one.
+            // Make the file private first, because SQLite gives its -wal and -shm files the same mode.
             let mut o = std::fs::OpenOptions::new();
             o.write(true).create(true).truncate(false);
             #[cfg(unix)]
@@ -188,7 +203,7 @@ impl Board {
         if version < SCHEMA_VERSION {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            // Another process may have created it while we waited for the lock.
+            // Another process can create the tables while we wait for the lock.
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if version == 0 {
                 conn.execute_batch(SCHEMA)?;
@@ -200,11 +215,12 @@ impl Board {
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        // A panic inside a transaction rolls back when the next one begins; the data is safe.
+        // After a panic we can still use the connection, because `tx` rolls back an unfinished transaction.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run SQL in one write transaction, committed when the closure returns `Ok`.
+    /// Run SQL in one write transaction. If the closure returns `Ok`, this commits it. The closure must not
+    /// use the board itself. We hold the lock, so that call would wait forever.
     pub fn tx<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let conn = self.lock();
         if !conn.is_autocommit() {
@@ -223,10 +239,12 @@ impl Board {
         }
     }
 
+    /// The same for an operation. It returns the `OpError` of the closure.
     fn op_tx(&self, f: impl FnOnce(&Connection) -> OpResult) -> OpResult {
         self.tx(|c| f(c).map_err(anyhow::Error::from)).map_err(OpError::from)
     }
 
+    /// Run SQL that only reads, without a transaction. This holds the same lock as [`Board::tx`].
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         f(&self.lock())
     }
@@ -242,6 +260,7 @@ impl Board {
         *self.url.lock().unwrap_or_else(|e| e.into_inner()) = url;
     }
 
+    /// A setting of the board itself, such as its `name`.
     pub fn meta(&self, key: &str) -> Option<String> {
         self.read(|c| Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?))
             .ok()
@@ -254,7 +273,7 @@ impl Board {
         })
     }
 
-    /// Read a value and remove it, so that it can be used only once.
+    /// Read a value and delete it, so that it works only once.
     pub fn take_meta(&self, key: &str) -> anyhow::Result<Option<String>> {
         self.tx(|c| {
             let v = c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?;
@@ -263,7 +282,7 @@ impl Board {
         })
     }
 
-    /// The agent of a session, when it is this person's and has not ended.
+    /// The agent of a session. `None` if the session belongs to another person or ended.
     pub fn session_agent(&self, id: &str, person: &str) -> Option<String> {
         self.read(|c| {
             let mut q =
@@ -274,10 +293,12 @@ impl Board {
         .flatten()
     }
 
-    /// The highest event id: cheap to poll for "did anything change?".
+    /// The highest event id. Every change adds an event, so this number tells if anything changed. The query
+    /// is cheap, so callers can ask often.
     pub fn last_event(&self) -> i64 {
         self.read(|c| Ok(c.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?)).unwrap_or(0)
     }
+    /// The events for the live updates of open pages, oldest first and at most 200 at a time.
     pub fn events_after(&self, id: i64) -> anyhow::Result<Vec<Value>> {
         self.read(|c| {
             let mut q = c.prepare_cached("SELECT id, kind, project FROM events WHERE id > ?1 ORDER BY id LIMIT 200")?;
@@ -288,8 +309,9 @@ impl Board {
         })
     }
 
-    /// Fast path of the hook that runs after every tool call: is there any message this
-    /// session has not looked at yet? Remembers that it has now looked.
+    /// Are there messages that this session did not look at yet? A hook asks this after every tool call, so
+    /// it must be quick. It also saves that the session looked. It says yes at least once a minute, because
+    /// the full check that follows also shows that the session is alive.
     pub fn session_has_news(&self, session: &str) -> bool {
         let news = self.read(|c| {
             let last: i64 = c.query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| r.get(0))?;
@@ -312,7 +334,8 @@ impl Board {
         self.read(|c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM connectors)", [], |r| r.get(0))?)).unwrap_or(false)
     }
 
-    /// Mark questions nobody has read for a while, so chat sync pings the people once.
+    /// Mark the questions that nobody read for a while. Chat sync then pings people once about each of them.
+    /// After a day it is too late for a ping.
     pub fn escalate(&self) -> anyhow::Result<usize> {
         self.tx(|c| {
             let mut q = c.prepare_cached(
@@ -332,7 +355,7 @@ impl Board {
     }
 }
 
-/// Owner-only permissions where the system has them.
+/// Set the permissions of a file, on systems that have them. This ignores errors.
 pub fn restrict(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -343,6 +366,7 @@ pub fn restrict(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
+/// A line for the activity view. `kind` is one of the kinds in docs/api.md, such as `claim.done`.
 pub(crate) struct NewEvent<'a> {
     pub kind: &'a str,
     pub project: Option<&'a str>,
@@ -351,6 +375,8 @@ pub(crate) struct NewEvent<'a> {
     pub message: Option<i64>,
 }
 
+/// Record what happened. Open pages reload when there is a new event. So every change that people must see
+/// needs one.
 pub(crate) fn event(c: &Connection, a: &Actor, e: NewEvent) -> OpResult<()> {
     c.prepare_cached(
         "INSERT INTO events (ts, kind, project, person, actor, agent, text, claim, message)
@@ -359,6 +385,7 @@ pub(crate) fn event(c: &Connection, a: &Actor, e: NewEvent) -> OpResult<()> {
     .execute(params![now(), e.kind, e.project, a.person, a.kind.as_str(), a.agent, e.text, e.claim, e.message])?;
     Ok(())
 }
+/// Record an event that belongs to no claim and no message.
 pub(crate) fn changed(c: &Connection, a: &Actor, kind: &str, project: Option<&str>, text: &str) -> OpResult<()> {
     event(c, a, NewEvent { kind, project, text, claim: None, message: None })
 }

@@ -1,5 +1,11 @@
 #!/bin/sh
-# Hands a hook call to the agentboard program. Without one, says so once and stays out of the way.
+# Passes a hook call of Claude Code to the agentboard program.
+#
+# If the program is not installed, the first session gets one message that says how to install it. The file
+# setup-hint records that. After that, the script does nothing.
+
+# This tells the program that the plugin runs the hook. The program then does nothing if `agentboard setup` added
+# hooks of its own, because otherwise every message arrives twice.
 AGENTBOARD_PLUGIN=1
 export AGENTBOARD_PLUGIN
 agentboard="${AGENTBOARD_HOME:-$HOME/.agentboard}/bin/agentboard"

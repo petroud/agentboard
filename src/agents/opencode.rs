@@ -1,7 +1,8 @@
-//! opencode: a plugin (`opencode.js`, for opencode 1 and 2) and a skill. opencode has no
-//! hooks in its config, and its config file may have comments we can't keep, so that file
-//! is never touched. Neither is AGENTS.md: having one would hide the one of Claude Code,
-//! which opencode reads when it has none itself.
+//! opencode: a plugin (`opencode.js`, for opencode 1 and 2) and a skill.
+//!
+//! opencode has no hooks in its config. Its config file can have comments that we can't keep, so we never
+//! change that file. We don't add an AGENTS.md either. opencode reads the instructions of Claude Code when it
+//! has no AGENTS.md, and a new one would hide them.
 //!
 //! The plugin sends `{"event","session","cwd","fresh"?}` and reads `{"text"}`.
 
@@ -27,7 +28,7 @@ pub const AGENT: Agent = Agent {
     read: read_call,
     write: |_, text, _| Reply::json(json!({"text": text})),
     silent: "",
-    // Its server keeps old sessions open for good: those must not take messages for ever.
+    // The server of opencode never closes old sessions. With this limit, they stop taking messages.
     wait: Duration::from_secs(3600),
     hint: "",
     finds_agentboard: true,

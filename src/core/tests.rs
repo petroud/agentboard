@@ -1,8 +1,11 @@
+//! Tests of the board through [`Board::call`], which every part of Agent Board uses.
+
 use serde_json::{Value, json};
 
 use super::*;
 
-/// A board with Ada (owner), Bob and Mei, a project "shop" with web and api, and "ops" with infra.
+/// A board with three people: Ada, who owns it, Bob and Mei. The project "shop" has the repos web and api,
+/// and "ops" has infra.
 struct Team(Board);
 
 impl Team {
@@ -26,7 +29,7 @@ impl Team {
     fn err(&self, a: &Actor, op: &str, p: Value) -> OpError {
         self.0.call(a, op, p).err().unwrap_or_else(|| panic!("{op} should have been refused"))
     }
-    /// A running agent session.
+    /// Start an agent session in a repo.
     fn agent(&self, person: &str, session: &str, repo: &str) -> Actor {
         let mut a = Actor::new(person, Kind::Agent, "cli");
         a.agent = Some("claude".into());
@@ -34,6 +37,7 @@ impl Team {
         self.ok(&a, "session.start", json!({"repo": repo}));
         a
     }
+    /// The subjects of the new messages for a caller. After this call, they count as read.
     fn inbox(&self, a: &Actor) -> Vec<String> {
         let v = self.ok(a, "inbox", json!({}));
         v.as_array().unwrap().iter().map(|m| m["subject"].as_str().unwrap().to_string()).collect()
@@ -49,9 +53,11 @@ fn session_live(b: &Team, id: &str) -> bool {
 fn human(p: &str) -> Actor {
     Actor::new(p, Kind::Human, "ui")
 }
+/// The parameters to claim a task in the repo web.
 fn web(n: &str) -> Value {
     json!({"repo": "web", "task": n, "what": "work on it"})
 }
+/// A task in the repo web, with more parameters.
 fn t(n: &str, more: Value) -> Value {
     let mut v = json!({"repo": "web", "task": n});
     for (k, x) in more.as_object().unwrap() {
@@ -73,7 +79,7 @@ fn a_task_has_one_holder_however_it_is_written() {
     }
     let e = b.err(&bob, "claim", json!({"repo": "WEB", "task": "#123", "what": "x"}));
     assert_eq!(e.code, "taken", "a repo's name does not depend on case");
-    // Another session of the same person is someone else, too.
+    // Another session of the same person can't claim it either.
     assert_eq!(b.err(&b.agent("ada", "a2", "web"), "claim", web("#123")).code, "taken");
     b.ok(&ada, "done", t("#123", json!({"summary": "x"})));
     b.ok(&bob, "claim", web("#123"));
@@ -101,7 +107,7 @@ fn an_agent_takes_over_only_what_is_abandoned() {
     b.sql("UPDATE claims SET updated = updated - 25000; UPDATE sessions SET seen = seen - 25000 WHERE id = 'a'");
     let c = b.ok(&bob, "claim", over.clone());
     assert_eq!(c["claim"]["person"], "bob");
-    // A person may, at any time.
+    // A person may take over a task at any time.
     assert_eq!(b.ok(&human("ada"), "claim", over)["claim"]["person"], "ada");
 }
 
@@ -169,7 +175,7 @@ fn an_approval_is_a_persons() {
     assert_eq!(b.err(&b.agent("bob", "b", "web"), "approve", approve.clone()).code, "forbidden");
     b.ok(&b.agent("bob", "b", "web"), "review", approve.clone());
     assert_eq!(b.err(&ada, "done", t("1", json!({}))).code, "blocked", "a review is not an approval");
-    b.ok(&human("ada"), "approve", approve); // one's own agent's work, too
+    b.ok(&human("ada"), "approve", approve); // a person may approve the work of their own agent
     b.ok(&ada, "done", t("1", json!({})));
 }
 
@@ -245,7 +251,7 @@ fn a_message_about_a_task_goes_to_whoever_holds_it() {
     b.ok(&human("ada"), "send", json!({"text": "Is web#12 nearly there?", "project": "shop"}));
     assert!(b.inbox(&b1).is_empty(), "left to the session on the task");
     assert_eq!(b.inbox(&b2), ["Is web#12 nearly there?"], "even from another project's folder");
-    // Once that session is gone, someone else hears it.
+    // After that session ended, another session gets the message.
     b.ok(&human("ada"), "send", json!({"text": "And now?", "task": {"repo": "web", "task": "#12"}}));
     b.ok(&b2, "session.end", json!({}));
     assert_eq!(b.inbox(&b1), ["And now?"]);
@@ -304,7 +310,7 @@ fn a_person_talks_to_their_own_agents() {
     assert_eq!(b.inbox(&a1), ["Keep it small"], "from the task's thread");
     b.ok(&human("ada"), "send", json!({"text": "Lunch at one", "for": "agents", "project": "shop"}));
     assert_eq!(b.inbox(&a1), ["Lunch at one"]);
-    // The holder hears about reviews without asking.
+    // The holder gets a message about each review.
     b.ok(&b.agent("bob", "b", "web"), "review", t("1", json!({"verdict": "changes", "note": "add a test"})));
     assert_eq!(b.inbox(&a1), ["Reviewed, needs changes: add a test"]);
 }
@@ -425,7 +431,7 @@ fn messages_queue_for_the_right_channels() {
     assert_eq!(sent(&m), ["slack pending", "discord pending"]);
     let m = b.ok(&human("ada"), "send", json!({"text": "hi", "project": "ops"}));
     assert_eq!(sent(&m), ["discord pending"], "a project without a channel uses the board's");
-    // What came from Slack is not sent back there, but reaches Discord.
+    // The message came from Slack, so chat sync does not send it back there. It does go to Discord.
     let mut slack = Actor::new("bob", Kind::Human, "slack");
     slack.origin = Some(Origin { channel: 1, external_id: "1.1".into(), external_thread: None });
     let m = b.ok(&slack, "send", json!({"text": "from slack", "project": "shop"}));
@@ -434,7 +440,7 @@ fn messages_queue_for_the_right_channels() {
     assert!(again.is_err(), "the same post is never imported twice");
 }
 
-// --- What the security review found ------------------------------------------------------
+// --- Security: problems that a review found ---------------------------------------------
 
 #[test]
 fn a_task_description_cannot_pose_as_the_board() {

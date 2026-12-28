@@ -1,4 +1,6 @@
-// The board: what needs you, the tickets, the stubs, and one ticket opened up.
+// The board view: messages that wait for you, the active claims, the finished ones, and one opened claim.
+//
+// The UI draws a claim as a paper ticket, so the code and the CSS call it a ticket.
 import { $, h, op, icon, markdown, avatar, who, agentName, span, time, ext, safeUrl, act, fail, toast, modal, confirmBox, field, select, drafts, empty, copyBlock, menu, wide, stick, ApiError } from './lib.js';
 import { face, sender, senderName, replyForm, options, conversation, markRead, matches, filterBox, taskTag } from './talk.js';
 
@@ -14,7 +16,7 @@ export async function load(app) {
   if (id) {
     open = app.status.claims.find(c => c.id === id) || closed.find(c => c.id === id)
       || (await op('claims', { status: 'all', limit: 500 })).find(c => c.id === id) || { missing: true, id };
-    // What was asked about the task sits in threads of its own: here it is one conversation.
+    // A question about a task has a thread of its own. Show all threads of the task as one conversation.
     if (!open.missing) {
       const roots = await op('messages', { claim: id, limit: 20 });
       const threads = await Promise.all(roots.map(m => op('thread', { id: m.id })));
@@ -25,6 +27,7 @@ export async function load(app) {
 }
 
 // ---- tickets ----
+// Claim → when this page first showed it. For its first 900 ms a ticket is `fresh`, and app.css animates it.
 const firstSeen = new Map();
 const fresh = id => {
   if (!firstSeen.has(id)) firstSeen.set(id, Date.now());
@@ -32,7 +35,7 @@ const fresh = id => {
 };
 const personOf = (app, id) => app.status.people.find(p => p.id === id)?.name || id;
 
-/** The latest word of each reviewer. */
+/** The latest verdict of each reviewer. */
 function reviews(app, c) {
   const latest = new Map();
   for (const r of c.reviews || []) latest.set(`${r.kind}:${r.person}:${r.actor}`, r);
@@ -106,7 +109,8 @@ export function render(data, app) {
     groups = [...by.values()].filter(g => g[1].length);
   }
   const n = app.status.claims.length;
-  // Over the board the opened ticket takes the keyboard; beside it, both stay in reach.
+  // On a narrow screen the opened ticket covers the board, so the keyboard must stay in the ticket. On a wide
+  // screen both are next to each other, and the keyboard reaches both.
   const covered = !!data.open && !wide.matches;
 
   return h(`div.view.board${data.open ? '.has-open' : ''}`, { 'data-key': 'board' },
@@ -159,7 +163,7 @@ function actions(app, c) {
       input: 'Why (optional)', confirm: 'Release', danger: !mine,
     }, 'release', 'reason', mine ? {} : { force: true }, 'Released'), true] : null,
   ];
-  // An agent finishes its own ticket, so the button for it is loud only when you hold it yourself.
+  // An agent marks its own task as done. So this button stands out only when you hold the claim yourself.
   return h('div.ticket-actions',
     mine ? [button('Mark done', c.agent ? '' : '.primary', finish), button('Approve', '', approve)]
       : [button('Looks good', '.primary', review('approve', { op: 'review', title: 'Review', input: 'Note (optional)', confirm: 'Record review' }, 'Review recorded')),
@@ -193,7 +197,8 @@ function drawer(app, data) {
     replyForm(app, `claim:${c.id}`, c.thread ? { re: c.thread } : { task: { repo: c.repo, task: c.task }, project: c.project }, 'Write about this task'));
 }
 
-let focused = null;
+let focused = null; // the opened ticket that has the focus
+/** Moves the focus into a ticket when it opens, and back to its place on the board when it closes. */
 export function after(app) {
   const id = app.data?.open?.id ?? null;
   if (id !== focused) {

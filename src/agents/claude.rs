@@ -29,7 +29,7 @@ pub const AGENT: Agent = Agent {
     finds_agentboard: cfg!(not(windows)),
 };
 
-/// Seconds until Claude Code stops the waiting hook.
+/// After this many seconds, Claude Code stops the hook that waits.
 const WAIT_LIMIT: u64 = 6 * 3600;
 
 fn settings(o: &Options) -> PathBuf {
@@ -40,7 +40,8 @@ fn skill(o: &Options) -> PathBuf {
     o.claude.join("skills").join("agentboard").join("SKILL.md")
 }
 
-/// With `args` the program is started directly: no shell, so nothing to quote.
+/// Our hooks, by event. With `args`, Claude Code starts the program without a shell, so we don't have to quote
+/// the path.
 fn hooks(o: &Options) -> Vec<(&'static str, Value)> {
     let bin = o.binary.display().to_string();
     let hook =
@@ -49,7 +50,7 @@ fn hooks(o: &Options) -> Vec<(&'static str, Value)> {
         ("SessionStart", hook(30)),
         ("UserPromptSubmit", hook(15)),
         ("PostToolUse", hook(10)),
-        // Waits in the background while the session is idle; exit code 2 wakes it.
+        // This one waits in the background while the session is idle. Exit code 2 wakes the session.
         (
             "Stop",
             json!({"type": "command", "command": bin, "args": ["hook", "claude", "wait"], "asyncRewake": true, "timeout": WAIT_LIMIT}),
@@ -82,7 +83,7 @@ fn installed(o: &Options) -> bool {
     groups::present(&value(o), AGENT.id)
 }
 
-/// Connected through the plugin, without `agentboard setup`.
+/// Whether Claude Code uses our plugin and has no hooks from `agentboard setup`.
 pub fn plugin_only(o: &Options) -> bool {
     let v = value(o);
     plugin(&v) && !groups::present(&v, AGENT.id)
@@ -90,7 +91,7 @@ pub fn plugin_only(o: &Options) -> bool {
 
 const TWICE: &str = "the agentboard plugin is on too; it stays quiet while these hooks are here, so you can remove it: claude plugin uninstall agentboard";
 
-/// Whether the Claude Code plugin of the same name is switched on.
+/// Whether our plugin for Claude Code is on.
 fn plugin(settings: &Value) -> bool {
     let on = |(k, v): (&String, &Value)| k.split('@').next() == Some("agentboard") && v.as_bool() == Some(true);
     settings["enabledPlugins"].as_object().is_some_and(|o| o.iter().any(on))
@@ -108,8 +109,9 @@ fn problems(o: &Options) -> Vec<String> {
     out
 }
 
-/// The plugin's hooks next to those of `agentboard setup`: one of them has to keep quiet, or every
-/// message arrives twice. The plugin's wrapper sets AGENTBOARD_PLUGIN.
+/// Whether this hook comes from the plugin while the hooks of `agentboard setup` are there too. Then the
+/// plugin's hook does nothing, because otherwise every message arrives twice. The plugin's script sets
+/// AGENTBOARD_PLUGIN.
 pub fn twice(host: &Host) -> bool {
     if (host.env)("AGENTBOARD_PLUGIN").is_none() {
         return false;
@@ -120,15 +122,15 @@ pub fn twice(host: &Host) -> bool {
     doc.is_some_and(|d| groups::present(&d.value(), AGENT.id))
 }
 
-/// `claude -p` and the Agent SDK: Claude Code doesn't exit while a hook is still waiting, so
-/// a script would hang for hours.
+/// Whether a script runs this session, with `claude -p` or the Agent SDK. Claude Code does not exit while a
+/// hook waits, so the script would hang for hours.
 pub fn one_shot(host: &Host) -> bool {
     (host.env)("CLAUDE_CODE_SESSION_ATTENDED").is_some_and(|v| v == "0")
         || (host.env)("CLAUDE_CODE_ENTRYPOINT").is_some_and(|v| v.starts_with("sdk"))
 }
 
 fn read(v: &Value, wait: bool) -> Option<Call> {
-    // A subagent would take messages away from the session a person sees.
+    // Ignore subagents. A message that a subagent reads would not reach the session that the person sees.
     if !text(v, "agent_id").is_empty() {
         return None;
     }
@@ -151,8 +153,8 @@ fn read(v: &Value, wait: bool) -> Option<Call> {
 
 fn write(call: &Call, text: String, wait: bool) -> Reply {
     if wait {
-        // With an empty stdout, Claude Code takes some words in the text ("No such file")
-        // for a missing script and drops it.
+        // Print something on stdout. If it is empty, Claude Code looks for words such as "No such file" in the
+        // text. It takes them for a missing script and drops the text.
         return Reply { stdout: "agentboard: new messages\n".into(), stderr: text, code: 2 };
     }
     let event = match call.event {
@@ -164,8 +166,8 @@ fn write(call: &Call, text: String, wait: bool) -> Reply {
     Reply::json(json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
 }
 
-/// Tell the commands this session runs who they are, through the file that Claude Code
-/// reads before each one. One plain assignment per line: that also works for PowerShell.
+/// Tell the commands of this session who runs them. Claude Code reads the file CLAUDE_ENV_FILE before each
+/// command. Each line has one simple assignment, because that also works for PowerShell.
 pub fn export(session: &str, host: &Host) {
     let Some(path) = (host.env)("CLAUDE_ENV_FILE") else { return };
     let old = std::fs::read_to_string(&path).unwrap_or_default();

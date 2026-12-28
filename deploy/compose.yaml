@@ -4,7 +4,7 @@
 #   docker compose up -d
 #   docker compose logs hub    shows the link that makes you the owner
 #
-# Everything the board knows is in the volume `agentboard_data`.
+# All data of the board is in the volume `agentboard_data`.
 name: agentboard
 
 services:

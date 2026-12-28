@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests bump.sh and release-notes.sh on a small made-up project.
+# Tests bump.sh and release-notes.sh on a small example project in a temporary folder.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 temp="$(mktemp -d)"

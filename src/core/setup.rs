@@ -1,4 +1,7 @@
 //! Projects, repos and chat channels.
+//!
+//! Functions that take a [`Board`] call Slack or Discord, which can take seconds. They run outside a
+//! transaction, because otherwise every other call would have to wait.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -10,6 +13,7 @@ use super::{
 };
 use crate::connect::{self, Card, Connector};
 
+/// Create a project or change it. If a field is missing, the project keeps its old value.
 pub fn project_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let id = text::slug(need(p, "id")?, "a project's id")?;
     let github = match &p["github"] {
@@ -39,7 +43,7 @@ pub fn project_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
 
 pub fn project_remove(c: &Connection, a: &Actor, id: &str) -> OpResult {
     let id = text::slug(id, "a project's id")?;
-    // Its repos go with it (the foreign key); claims, messages and events stay as they were.
+    // The foreign key also deletes its repos. Claims, messages and events stay.
     if c.execute("DELETE FROM projects WHERE id = ?1", [&id])? == 0 {
         return Err(not_found(format!("no project '{id}'")));
     }
@@ -49,6 +53,7 @@ pub fn project_remove(c: &Connection, a: &Actor, id: &str) -> OpResult {
     Ok(json!({}))
 }
 
+/// Put a repo in a project, or move it to another one.
 pub fn repo_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let name = text::repo(need(p, "name")?)?;
     let project = project_or_all(c, &p["project"])?.ok_or_else(|| invalid("'project' is missing"))?;
@@ -56,7 +61,8 @@ pub fn repo_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
         Some(u) if !u.is_empty() => Some(web_url(u).ok_or_else(|| invalid("'url' is the repo's https:// address"))?),
         _ => None,
     };
-    // Rules can differ between projects, so an agent may add a repo but not move one.
+    // Projects can have different house rules. So an agent may add a repo, but it may not move one to another
+    // project.
     let now_in: Option<(String, Option<String>)> = c
         .query_row("SELECT project, url FROM repos WHERE name = ?1 COLLATE NOCASE", [&name], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -73,7 +79,7 @@ pub fn repo_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
          ON CONFLICT (name) DO UPDATE SET project = ?2, url = coalesce(?3, url)",
         params![name, project, url],
     )?;
-    // Work under way in the repo moves with it.
+    // The active claims in the repo move with it.
     c.execute(
         "UPDATE claims SET project = ?1 WHERE repo = ?2 COLLATE NOCASE AND status = 'active'",
         params![project, name],
@@ -95,7 +101,7 @@ pub fn repo_remove(c: &Connection, a: &Actor, name: &str) -> OpResult {
     Ok(json!({}))
 }
 
-/// A git remote or web address as a plain https URL, with any credentials in it dropped.
+/// Turn a git remote or a web address into a plain https URL. This drops a user name or password in it.
 pub fn web_url(s: &str) -> Option<String> {
     let s = s.trim().trim_end_matches('/').trim_end_matches(".git");
     let rest = if let Some(r) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
@@ -120,6 +126,7 @@ fn chat_error(kind: &str, e: anyhow::Error) -> OpError {
     OpError::new("chat", format!("{kind} said: {e:#}"))
 }
 
+/// The connection to Slack or Discord, with the stored token.
 fn connector(b: &Board, kind: &str) -> OpResult<Box<dyn Connector>> {
     let token: Option<String> = b.read(|c| {
         Ok(c.query_row("SELECT token FROM connectors WHERE kind = ?1", [kind], |r| r.get(0)).optional()?)
@@ -128,6 +135,7 @@ fn connector(b: &Board, kind: &str) -> OpResult<Box<dyn Connector>> {
     connect::build(kind, &token, connect::api_base(kind).as_deref()).map_err(|e| invalid(e.to_string()))
 }
 
+/// The state of both connectors, connected or not. It never contains a token.
 pub fn connectors(c: &Connection) -> OpResult {
     let mut out = vec![];
     for kind in ["slack", "discord"] {
@@ -150,6 +158,7 @@ pub fn channels(c: &Connection) -> OpResult<Vec<Value>> {
     Ok(q.query_map([], view::channel)?.collect::<Result<_, _>>()?)
 }
 
+/// Connect Slack or Discord. This tries the token first, so the board never stores a wrong one.
 pub fn connector_save(b: &Board, a: &Actor, p: &Value) -> OpResult {
     let kind = need(p, "kind")?;
     let token = need(p, "token")?.trim();
@@ -176,12 +185,15 @@ pub fn connector_remove(c: &Connection, a: &Actor, kind: &str) -> OpResult {
     Ok(json!({}))
 }
 
+/// Ask Slack or Discord for the channels where the bot can post.
 pub fn connector_channels(b: &Board, p: &Value) -> OpResult {
     let kind = need(p, "kind")?;
     let list = connector(b, kind)?.channels().map_err(|e| chat_error(kind, e))?;
     Ok(list.into_iter().map(|c| json!({"external": c.external, "name": c.name})).collect::<Vec<_>>().into())
 }
 
+/// Sync a chat channel. `external` is its id or its name. Without a project, the channel is for all projects
+/// that have no channel of their own.
 pub fn channel_save(b: &Board, a: &Actor, p: &Value) -> OpResult {
     let kind = need(p, "connector")?;
     let external = need(p, "external")?.trim();
@@ -216,6 +228,7 @@ pub fn channel_remove(c: &Connection, a: &Actor, id: i64) -> OpResult {
     Ok(json!({}))
 }
 
+/// Post a test message and save the result as the state of the channel.
 pub fn channel_test(b: &Board, p: &Value) -> OpResult {
     let id = need_id(p)?;
     let row: Option<(String, String)> = b.read(|c| {
@@ -241,8 +254,11 @@ pub fn channel_test(b: &Board, p: &Value) -> OpResult {
     sent.map(|_| json!({})).map_err(|e| chat_error(&kind, e))
 }
 
+/// Make a code that links a chat account to the caller. The account that posts it in a synced channel within
+/// 15 minutes then belongs to the caller. A new code replaces the old one.
 pub fn link_code(c: &Connection, a: &Actor) -> OpResult {
-    // Letters and digits that are hard to mix up; 32^6 codes, short-lived and single-use.
+    // Leave out 0, 1, I and O, because people mix them up. Six characters are enough, because a code works
+    // once and only for a short time.
     const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     let mut raw = [0u8; 6];
     getrandom::fill(&mut raw).map_err(|e| OpError::new("internal", e.to_string()))?;
@@ -253,6 +269,7 @@ pub fn link_code(c: &Connection, a: &Actor) -> OpResult {
     Ok(json!({"code": code, "expires": expires}))
 }
 
+/// Unlink a chat account. People can unlink their own, and an owner can unlink any account.
 pub fn link_remove(c: &Connection, a: &Actor, role: &str, p: &Value) -> OpResult {
     let n = c.execute(
         "DELETE FROM links WHERE connector = ?1 AND external = ?2 AND (?3 OR person = ?4)",

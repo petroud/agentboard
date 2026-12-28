@@ -1,4 +1,4 @@
-// The timeline: what happened, by day.
+// The activity view: what happened on the board, by day.
 import { h, op, avatar, nameOf, agentName, clock, day, empty, select } from './lib.js';
 import { matches, filterBox } from './talk.js';
 
@@ -16,12 +16,12 @@ export async function load(app) {
   }
   return { events, more };
 }
-// Said once: an answer is also a message, and being read is shown on the message itself.
+// Leave these out. An answer is also a message of its own, and each message shows who read it.
 const SKIP = new Set(['message.answered', 'message.read']);
 const CLAIM = { started: 'claimed', progress: 'on', done: 'finished', released: 'let go of', takeover: 'took over', reviewed: 'reviewed' };
 const CHANGED = { rule: 'rule', project: 'project', channel: 'chat channel', credential: 'key', invite: 'invite', sync: 'chat copy' };
 
-/** Changes of one kind by one person in a row read as one. */
+/** Joins changes of the same kind that one person made shortly after each other. */
 function gather(events) {
   const out = [];
   for (const e of events) {
@@ -32,7 +32,7 @@ function gather(events) {
   return out;
 }
 
-/** The rest of the sentence after the name. */
+/** The sentence about an event, without the name at its start. */
 function told(app, e) {
   const [family, verb] = e.kind.split('.');
   if (family === 'claim') {
@@ -57,7 +57,7 @@ function told(app, e) {
 export function render({ events, more }, app) {
   const name = id => app.status.people.find(p => p.id === id)?.name || id || 'The board';
   const project = id => app.status.projects.find(p => p.id === id)?.name;
-  // Pages are cut by id; days read in time order.
+  // The board returns pages in the order of the ids. Sort by time, so that each day is one group.
   const shown = gather([...events].filter(e => !SKIP.has(e.kind)).sort((a, b) => b.ts - a.ts || b.id - a.id))
     .filter(e => matches(app, ...e.texts, name(e.person), e.agent && agentName(e.agent), project(e.project)));
   const days = [];

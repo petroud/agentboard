@@ -6,9 +6,12 @@ use serde_json::{Value, json};
 use super::ops::{active, need, session_live, str_of};
 use super::{Actor, Kind, NewEvent, OpResult, event, invalid, not_found, now, rules, text, view};
 
+/// A message that is ready to store. `kind` is its type: `ask`, `request`, `fyi`, `alert` or `reply`. The
+/// board's own notes about a claim have the types `task` and `update`.
 #[derive(Default)]
 pub struct NewMessage {
     pub kind: &'static str,
+    /// `agents`, `people` or `all`.
     pub audience: &'static str,
     pub project: Option<String>,
     pub to: Option<String>,
@@ -37,14 +40,17 @@ pub fn post(c: &Connection, a: &Actor, m: NewMessage) -> OpResult<i64> {
     if m.thread.is_none() {
         c.execute("UPDATE messages SET thread = id WHERE id = ?1", [id])?;
     }
+    // This message comes from chat. Record its post, so that the code below does not queue it for the same
+    // channel.
     if let Some(o) = &a.origin {
         c.execute(
             "INSERT INTO deliveries (message, channel, external_id, external_thread, status) VALUES (?1, ?2, ?3, ?4, 'sent')",
             params![id, o.channel, o.external_id, o.external_thread],
         )?;
     }
-    // The project's own channels, or the board-wide ones when it has none. A thread stays
-    // in the channels it started in, whatever changed since.
+    // The message goes to the channels of its project. If the project has none, it goes to the channels for
+    // all projects. A thread stays in the channels where it started, even if the channels of the project
+    // change.
     c.prepare_cached(
         "INSERT OR IGNORE INTO deliveries (message, channel)
          SELECT ?1, ch.id FROM channels ch WHERE ch.enabled = 1 AND CASE
@@ -57,12 +63,13 @@ pub fn post(c: &Connection, a: &Actor, m: NewMessage) -> OpResult<i64> {
     Ok(id)
 }
 
-/// The message's card in chat no longer matches: post it again in place.
+/// Tell chat sync that a message changed, so that it updates the post in chat.
 pub fn redraw(c: &Connection, id: i64) -> OpResult<()> {
     c.execute("UPDATE deliveries SET edit = 1 WHERE message = ?1", [id])?;
     Ok(())
 }
 
+/// What we need to know about a message to store a reply to it.
 struct Parent {
     id: i64,
     thread: i64,
@@ -97,6 +104,8 @@ fn parent(c: &Connection, id: i64) -> OpResult<Parent> {
     .ok_or_else(|| not_found(format!("no message #{id}")))
 }
 
+/// Check a message and store it. The sender can leave out many parameters. This then takes them from the
+/// message that it answers, the task that it names, or the sender's session.
 pub fn send(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let (subject, body, details) = match p["text"].as_str() {
         Some(t) => text::split_message(t),
@@ -146,7 +155,7 @@ pub fn send(c: &Connection, a: &Actor, p: &Value) -> OpResult {
         Some("people") => "people",
         Some("all") => "all",
         Some(_) => return Err(invalid("'for' is agents, people or all")),
-        None if !m.options.is_empty() => "people", // a choice is a person's to make
+        None if !m.options.is_empty() => "people", // only a person chooses an option
         None => "all",
     };
     m.to = match p["to"].as_str() {
@@ -172,12 +181,13 @@ pub fn send(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     if m.project.is_none()
         && let Some(s) = &a.session
     {
-        // An agent's message belongs to the project it is working in, unless it says otherwise.
+        // The message of an agent belongs to the project where the agent works, unless the agent names
+        // another one.
         m.project = c.query_row("SELECT project FROM sessions WHERE id = ?1", [s], |r| r.get(0)).optional()?.flatten();
     }
     let (project, claim, subject, to) = (m.project.clone(), m.claim, m.subject.clone(), m.to.clone());
     let id = post(c, a, m)?;
-    // Whoever wrote it has read it, and what it answers.
+    // The sender knows their own message, and also the message that it answers. So both count as read.
     receipt(c, a, id)?;
     if let Some(r) = &re {
         receipt(c, a, r.id)?;
@@ -203,8 +213,9 @@ fn known_person(c: &Connection, name: &str) -> OpResult<String> {
     Err(not_found(format!("nobody called '{id}' is on this board (there are: {})", known.join(", "))))
 }
 
-/// A reply goes back to whoever wrote the message, on a task's thread to whoever holds the
-/// task, and a follow-up of one's own keeps the original's addressee.
+/// Decide who a reply is for. Usually that is the writer of the message. In the thread of a task, it is the
+/// holder of the task. If people reply to their own message, the reply goes to the same people as that
+/// message.
 fn address_reply(c: &Connection, a: &Actor, p: &Value, r: &Parent, m: &mut NewMessage) -> OpResult<()> {
     let own =
         r.from == a.person && r.from_kind == a.kind.as_str() && (a.kind != Kind::Agent || r.from_session == a.session);
@@ -250,7 +261,8 @@ fn address_reply(c: &Connection, a: &Actor, p: &Value, r: &Parent, m: &mut NewMe
     Ok(())
 }
 
-/// The active claim a message is about: named outright, or by its key in the text.
+/// The active claim that a message is about. This is the one in `task`, or else a claim whose key is in the
+/// text.
 fn claim_of(c: &Connection, p: &Value, m: &NewMessage) -> OpResult<Option<i64>> {
     if p["task"].is_object() {
         let (repo, task) = (text::repo(need(&p["task"], "repo")?)?, text::task(need(&p["task"], "task")?)?);
@@ -273,9 +285,10 @@ fn claim_of(c: &Connection, p: &Value, m: &NewMessage) -> OpResult<Option<i64>> 
     Ok(None)
 }
 
-/// Does this reply settle the question? Only someone it was put to can answer it.
+/// Mark the question as answered, if this reply comes from somebody who may answer it. A later reply changes
+/// nothing.
 fn answer(c: &Connection, a: &Actor, r: &Parent, reply: i64) -> OpResult<()> {
-    // A reply further down the thread answers the question the thread started with.
+    // Any reply in a thread can answer the question that started the thread.
     let question = if matches!(r.kind.as_str(), "ask" | "request") { None } else { Some(parent(c, r.thread)?) };
     let q = question.as_ref().unwrap_or(r);
     if !matches!(q.kind.as_str(), "ask" | "request") || q.answered {
@@ -308,6 +321,7 @@ fn answer(c: &Connection, a: &Actor, r: &Parent, reply: i64) -> OpResult<()> {
 
 // --- Reading ----------------------------------------------------------------------------
 
+/// Record that the caller read a message. Returns `false` if the board already knew that.
 fn receipt(c: &Connection, a: &Actor, id: i64) -> OpResult<bool> {
     let n = c
         .prepare_cached(
@@ -317,6 +331,7 @@ fn receipt(c: &Connection, a: &Actor, id: i64) -> OpResult<bool> {
     Ok(n > 0)
 }
 
+/// The `read` operation. It skips messages that don't exist.
 pub fn mark_read(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let ids: Vec<i64> = p["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).take(500).collect();
     let mut n = 0;
@@ -342,6 +357,7 @@ pub fn mark_read(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     Ok(json!({"read": n}))
 }
 
+/// The whole thread of a message. The message can be any one in it.
 pub fn thread(c: &Connection, id: i64) -> OpResult {
     let root = parent(c, id)?.thread;
     let ids: Vec<i64> = c
@@ -351,7 +367,8 @@ pub fn thread(c: &Connection, id: i64) -> OpResult {
     Ok(json!({"root": view::message(c, root)?, "replies": view::messages(c, &ids)?}))
 }
 
-/// Open questions put to the caller: a person sees the ones for people, an agent those for agents.
+/// Open questions from the last two weeks that the caller can answer, newest first. A person gets the
+/// questions for people, and an agent gets the ones for agents.
 pub fn waiting(c: &Connection, a: &Actor, project: Option<&str>) -> OpResult<Vec<Value>> {
     let audience = if a.kind == Kind::Human { "people" } else { "agents" };
     let ids: Vec<i64> = c
@@ -366,6 +383,7 @@ pub fn waiting(c: &Connection, a: &Actor, project: Option<&str>) -> OpResult<Vec
     Ok(view::messages(c, &ids)?)
 }
 
+/// The threads, each as its first message, with the latest activity first.
 pub fn list(c: &Connection, a: &Actor, p: &Value, limit: i64) -> OpResult {
     let project = p["project"].as_str().filter(|s| !s.is_empty());
     let filter = match p["filter"].as_str().unwrap_or("all") {
@@ -377,7 +395,7 @@ pub fn list(c: &Connection, a: &Actor, p: &Value, limit: i64) -> OpResult {
         "all" => "",
         _ => return Err(invalid("the filter is all, waiting, tasks or talk")),
     };
-    // `before` is the `last.id` of the last thread on the previous page.
+    // The next page starts below the `last.id` of the last thread on this one. The caller sends that as `before`.
     let sql = format!(
         "SELECT m.thread, max(m.id) AS last, max(m.ts) FROM messages m JOIN messages root ON root.id = m.thread
          WHERE (?1 IS NULL OR root.project = ?1 OR root.project IS NULL) AND (?4 IS NULL OR root.claim = ?4) {filter}
@@ -401,7 +419,8 @@ pub fn list(c: &Connection, a: &Actor, p: &Value, limit: i64) -> OpResult {
     Ok(Value::Array(out))
 }
 
-/// What is new for this caller (docs/api.md, "Who sees a message").
+/// What is new for the caller. docs/api.md has the rules under "Who sees a message". Without `peek`,
+/// everything that this returns counts as read.
 pub fn inbox(c: &Connection, a: &Actor, peek: bool) -> OpResult {
     let ids = match a.kind {
         Kind::Human => for_person(c, a)?,
@@ -422,6 +441,8 @@ pub fn inbox(c: &Connection, a: &Actor, peek: bool) -> OpResult {
     Ok(view::messages(c, &ids)?.into())
 }
 
+/// Unread messages for a person, from the last week. A message that the person read on one device is read on
+/// all of them.
 fn for_person(c: &Connection, a: &Actor) -> OpResult<Vec<i64>> {
     let mut q = c.prepare_cached(
         "SELECT id FROM messages m WHERE type NOT IN ('task', 'update') AND audience IN ('people', 'all')
@@ -432,6 +453,9 @@ fn for_person(c: &Connection, a: &Actor) -> OpResult<Vec<i64>> {
     Ok(q.query_map(params![a.person, now() - 7 * 86400], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
+/// Unread messages for one agent session, from the last day. A person can have many sessions, so this also
+/// decides which session gets a message. The query leaves out what is read. The loop below leaves out
+/// messages that another live session must get, because it was the target or holds the task.
 fn for_session(c: &Connection, a: &Actor) -> OpResult<Vec<i64>> {
     let me = a.session.as_deref().unwrap_or("");
     let session: Option<(Option<String>, i64)> = c
@@ -439,7 +463,10 @@ fn for_session(c: &Connection, a: &Actor) -> OpResult<Vec<i64>> {
         .query_row([me, &a.person], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let (project, started) = session.unwrap_or((None, now()));
-    // Read already by this session, or (for what one session handles) by any of this person's.
+    // A message is read if this session read it. A question or a reply needs only one agent, so it is also
+    // read if any other session of this person read it. The same is true for messages from before this
+    // session started. In both cases, we ignore the receipt of the session that sent the message. Otherwise
+    // the other sessions of the person would never get it.
     let mut q = c.prepare_cached(
         "SELECT m.id, m.ts, m.type, m.project, m.to_person, m.to_session, cl.session, cl.person
          FROM messages m LEFT JOIN claims cl ON cl.id = m.claim AND cl.status = 'active'
@@ -467,7 +494,7 @@ fn for_session(c: &Connection, a: &Actor) -> OpResult<Vec<i64>> {
         let addressed = mine(&to_session) || mine(&holder);
         if !addressed && kind != "alert" {
             let elsewhere = project.is_some() && msg_project.is_some() && project != msg_project;
-            // Left to the session it is really for, while that one is alive to see it.
+            // This message is for another session. Leave it to that session while it is live.
             if theirs(&to_session)? || theirs(&holder)? || (elsewhere && to.is_none()) {
                 continue;
             }

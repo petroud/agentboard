@@ -1,14 +1,15 @@
-// How the team works together. Every rule reads as one sentence.
+// The rules view: the house rules of the team. It shows each rule as one sentence, and the form edits that sentence.
 import { h, op, act, toast, confirmBox, field, select, empty } from './lib.js';
 
 const WHEN = [['always', 'At any time'], ['claim', 'Before a task is claimed'], ['progress', 'Before progress is posted'], ['done', 'Before a task is done'], ['release', 'Before a task is released'], ['takeover', 'Before a task is taken over']];
 const NEEDS = [['', 'nothing, it is guidance'], ['summary', 'a summary'], ['link', 'a link to the work'], ['review', 'someone else’s review'], ['peer-review', 'another person’s review'], ['approval', 'a person’s approval'], ['max-claims', 'a limit on open claims']];
 const LEVEL = [['block', 'Blocks'], ['warn', 'Warns'], ['guide', 'Tells']];
+// Whether the board can check this need at this moment. `save` in src/core/rules.rs has the same conditions.
 const fits = (on, need) => !need || (need === 'max-claims' ? on === 'claim'
   : on !== 'always' && !(on === 'claim' && ['review', 'peer-review', 'approval'].includes(need)));
 const label = (list, v) => list.find(x => x[0] === (v ?? ''))?.[1] ?? v;
 
-let editing = null; // the rule being written, or null
+let editing = null; // the rule in the form, or null
 
 export async function load(app) {
   const [rules, presets] = await Promise.all([op('rules', app.project ? { project: app.project } : {}), op('rule.presets')]);
@@ -30,7 +31,7 @@ function sentence(r) {
 
 function form(app) {
   const r = editing;
-  // The sentence only offers what can be checked: see `fits`.
+  // When the two choices don't fit together, change the other one. See `fits`.
   const set = (key, parse = v => v) => e => {
     r[key] = parse(e.target.value);
     if (key === 'require' && r.require) {

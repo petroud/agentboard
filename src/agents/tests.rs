@@ -1,3 +1,5 @@
+//! Tests of the setup for each agent and of the hook formats. They run on a temporary home folder and never
+//! touch the real config of an agent.
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-/// Runs a hook with a made-up board that answers `says`. Returns what it was asked, too.
+/// Run a hook with a fake board that answers `says`. Returns the reply and the call that the board got.
 fn ask(
     agent: &str,
     mode: Option<&str>,
@@ -72,7 +74,7 @@ fn claude_and_codex_hooks() {
             assert_eq!((call.agent, call.event, call.fresh), (agent, expect, fresh));
             assert_eq!((call.session.as_str(), call.cwd.as_path()), ("5f2c-1", Path::new("/w/web")));
             assert_eq!(ask(agent, None, input.clone(), None, &[]).0, Reply::default());
-            // A subagent leaves the messages to the session that started it.
+            // A subagent gets no messages, because they are for the session that started it.
             let (r, call) =
                 ask(agent, None, with(input, json!({"agent_id": "a1", "agent_type": "Explore"})), Some("x"), &[]);
             assert!(r == Reply::default() && call.is_none());
@@ -101,7 +103,7 @@ fn an_idle_claude_is_woken_by_exit_code_2() {
     }
     let person = [("CLAUDE_CODE_SESSION_ATTENDED", "1"), ("CLAUDE_CODE_ENTRYPOINT", "cli")];
     assert!(ask("claude", Some("wait"), stop.clone(), Some("x"), &person).1.is_some());
-    // Without `wait` it would hold up the end of the turn.
+    // Without `wait`, the hook would delay the end of the turn.
     assert!(ask("claude", None, stop, Some("x"), &[]).1.is_none());
 }
 
@@ -153,7 +155,7 @@ fn antigravity_hooks() {
         let (r, call) = ask("antigravity", None, of(skipped), Some("news"), &[]);
         assert!(r.stdout == "{}\n" && call.is_none());
     }
-    // The working folder, when it is given, says more than the workspace.
+    // If the hook gives the working folder, that is more exact than the workspace.
     assert_eq!(
         ask("antigravity", None, of(json!({"hookEventName": "SessionStart", "cwd": "/w/api"})), None, &[])
             .1
@@ -230,7 +232,7 @@ fn claude_sessions_know_who_they_are() {
     };
     assert_eq!(start("s1", None), "export AGENTBOARD_SESSION=s1\nexport AGENTBOARD_AGENT=claude\n");
     assert_eq!(start("s1", None), "export AGENTBOARD_SESSION=s1\nexport AGENTBOARD_AGENT=claude\n");
-    // Cleared, then resumed: the last one counts.
+    // The person cleared the session and then resumed it. The last line counts.
     start("s2", None);
     assert!(start("s1", None).ends_with(
         "SESSION=s2\nexport AGENTBOARD_AGENT=claude\nexport AGENTBOARD_SESSION=s1\nexport AGENTBOARD_AGENT=claude\n"
@@ -419,7 +421,7 @@ fn what_changed_since_setup_stays() {
     expect["model"] = json!("sonnet");
     expect["hooks"].as_object_mut().unwrap().shift_remove("Stop");
     assert_eq!(parse(&path), expect);
-    // The oldest copy is the one worth keeping.
+    // A second setup must not replace the backup, which has the person's original.
     install("claude", &o).unwrap();
     assert_eq!(fs::read_to_string(home.path().join(".claude/settings.json.agentboard-backup")).unwrap(), SETTINGS);
 }
@@ -617,7 +619,7 @@ fn codex_hooks_join_those_in_config_toml() {
     uninstall("codex", &o).unwrap();
     assert_eq!(files(home.path()), before);
 
-    // Edited since: ours goes, everything else stays.
+    // The person edited the file after setup. Only our part goes.
     install("codex", &o).unwrap();
     let edited = fs::read_to_string(&path).unwrap().replace("gpt-5", "gpt-6");
     fs::write(&path, edited).unwrap();
@@ -671,7 +673,7 @@ fn lines_in_agents_md() {
             new.starts_with(text) && new.contains("<!-- agentboard:start -->") && new.contains("agentboard claim TASK")
         );
         assert_eq!(new.contains("\r\n"), text.contains("\r\n"));
-        // Text added below ours survives an update of ours.
+        // The text that a person added below our lines is still there after an update.
         fs::write(&path, format!("{new}\nMore.\n")).unwrap();
         o.binary = put(home.path(), "x/agentboard", "");
         install("antigravity", &o).unwrap();
@@ -782,7 +784,7 @@ fn texts_are_in_step() {
     assert_eq!(shape(&hooks), shape(&ours));
 }
 
-/// The plugin for opencode, with made-up versions of both of its interfaces.
+/// Runs the tests of the opencode plugin, which use fakes of both plugin interfaces.
 #[test]
 fn opencode_plugin() {
     let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agents/opencode.test.mjs");
