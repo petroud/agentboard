@@ -553,7 +553,7 @@ fn a_task_has_one_thread_and_its_first_post_says_how_it_ended() {
     let task = json!({"repo": "web", "task": "123", "what": "debounce", "plain": "Search no longer flickers"});
     s.call(claude("ada"), "claim", task.clone());
     s.step();
-    assert!(s.slack.posted("C1")[0].to_string().contains("🎟 Ada's Claude claimed web#123"));
+    assert!(s.slack.posted("C1")[0].to_string().contains("🛠️ Ada's Claude claimed web#123"));
     s.call(claude("ada"), "progress", json!({"repo": "web", "task": "123", "note": "halfway"}));
     s.call(claude("ada"), "done", json!({"repo": "web", "task": "123", "summary": "merged"}));
     let r = s.step();

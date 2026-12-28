@@ -3,13 +3,17 @@
 
 use std::io::IsTerminal;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::config::{self, Config, Hub};
 use crate::core::{Actor, Board, Kind, OpError, OpResult};
+use crate::http;
+
+/// How long to wait for a hub when a person or an agent joins it.
+const WAIT: Duration = Duration::from_secs(20);
 
 /// Where the board is.
 pub enum Target {
@@ -21,20 +25,27 @@ pub enum Target {
 pub struct Client {
     pub target: Target,
     pub actor: Actor,
+    /// After this moment, calls to a hub fail at once. A hook makes several calls, and a hub that hangs must
+    /// not hold up the agent for each of them.
+    pub until: Option<Instant>,
+}
+
+/// Who runs this command, as far as we can tell.
+pub fn caller() -> Kind {
+    if crate::agents::session_from_env().is_some() || std::env::var_os("AGENTBOARD_AGENT").is_some() {
+        Kind::Agent
+    } else if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+        Kind::Human
+    } else {
+        Kind::Agent // a script or an agent we don't know: never assume a person
+    }
 }
 
 impl Client {
     /// The board that this machine uses. The caller is an agent if a coding agent runs the command. Otherwise
     /// it is the person at the terminal.
     pub fn open() -> Result<Client> {
-        let session = crate::agents::session_from_env();
-        let kind = if session.is_some() || std::env::var_os("AGENTBOARD_AGENT").is_some() {
-            Kind::Agent
-        } else if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
-            Kind::Human
-        } else {
-            Kind::Agent // this can be a script or an unknown agent, so don't treat it as a person
-        };
+        let (session, kind) = (crate::agents::session_from_env(), caller());
         let mut c = Client::open_as(kind, Duration::from_secs(20))?;
         if let Some((agent, id)) = session {
             c.actor.agent = Some(agent);
@@ -50,14 +61,9 @@ impl Client {
     pub fn open_as(kind: Kind, timeout: Duration) -> Result<Client> {
         let config = Config::load()?;
         if let Some(hub) = config.hub {
-            let http = ureq::Agent::config_builder()
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .user_agent(concat!("agentboard/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .into();
+            let http = http::client(&hub.url, timeout, None);
             let person = config.person.unwrap_or_default();
-            return Ok(Client { target: Target::Hub(hub, http), actor: Actor::new(&person, kind, "cli") });
+            return Ok(Client { target: Target::Hub(hub, http), actor: Actor::new(&person, kind, "cli"), until: None });
         }
         let board = Board::open(&config::home())?;
         let person = match config.person {
@@ -73,7 +79,7 @@ impl Client {
                 })
             }
         };
-        Ok(Client { target: Target::Local(Arc::new(board)), actor: Actor::new(&person, kind, "cli") })
+        Ok(Client { target: Target::Local(Arc::new(board)), actor: Actor::new(&person, kind, "cli"), until: None })
     }
 
     /// The board itself, if it is on this machine.
@@ -94,6 +100,10 @@ impl Client {
                 // types the command.
                 let person = self.actor.kind == Kind::Human && !hub.human_token.is_empty();
                 let token = if person { &hub.human_token } else { &hub.agent_token };
+                let unreachable = |e: String| OpError::new("offline", format!("can't reach {}: {e}", hub.url));
+                if self.until.is_some_and(|t| Instant::now() >= t) {
+                    return Err(unreachable("it took too long".into()));
+                }
                 let mut req = http
                     .post(format!("{}/api/op/{op}", hub.url))
                     .header("Authorization", format!("Bearer {token}"))
@@ -104,7 +114,6 @@ impl Client {
                 if let Some(a) = &self.actor.agent {
                     req = req.header("X-Agentboard-Agent", a);
                 }
-                let unreachable = |e: String| OpError::new("offline", format!("can't reach {}: {e}", hub.url));
                 let mut res = req.send_json(&params).map_err(|e| unreachable(e.to_string()))?;
                 let status = res.status();
                 let body: Value = res
@@ -131,17 +140,9 @@ fn remote_error(e: &Value) -> OpError {
     out
 }
 
-fn plain_http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .into()
-}
-
 /// Join a hub with an invite code. Returns the hub's answer: the new person and their two keys.
 pub fn join(url: &str, code: &str, handle: &str, name: &str) -> Result<Value> {
-    let mut res = plain_http()
+    let mut res = http::client(url, WAIT, None)
         .post(format!("{url}/api/join"))
         .send_json(json!({"code": code, "handle": handle, "name": name}))?;
     let body: Value = res.body_mut().read_json()?;
@@ -152,7 +153,7 @@ pub fn join(url: &str, code: &str, handle: &str, name: &str) -> Result<Value> {
 /// a new key for their agents. With an agent's key, it gets nothing else. Returns the person's handle and the
 /// part to save in the config.
 pub fn sign_in(url: &str, key: &str) -> Result<(String, Hub)> {
-    let http = plain_http();
+    let http = http::client(url, WAIT, None);
     let bearer = format!("Bearer {key}");
     let mut res = http.get(format!("{url}/api/me")).header("Authorization", &bearer).call()?;
     let me: Value = res.body_mut().read_json()?;

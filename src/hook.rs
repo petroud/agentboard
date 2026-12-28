@@ -63,7 +63,8 @@ pub fn run(call: &Call) -> Option<String> {
     if !valid(&call.session) {
         return None;
     }
-    let c = client(call, Duration::from_secs(4))?;
+    let mut c = client(call, Duration::from_secs(4))?;
+    c.until = Some(Instant::now() + Duration::from_secs(4));
     match call.event {
         Event::End => {
             c.call("session.end", json!({})).ok();

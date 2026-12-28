@@ -13,10 +13,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::client::{self, Client};
-use crate::config::{self, Config, DEFAULT_PORT, Hub};
+use crate::config::{self, Config, DEFAULT_PORT};
 use crate::core::{Kind, OpError, text};
 use crate::render::{self, Paint};
-use crate::{agents, demo, mcp, server};
+use crate::{agents, demo, http, mcp, server, setup};
 
 // The `///` comments on the types that clap reads, down to `Channel`, are the text of `--help`. Write them
 // for the people who use the command. Notes for the people who read the code start with `//`.
@@ -177,17 +177,8 @@ enum Cmd {
     /// Link your Slack or Discord account: prints a code to post in a mirrored channel
     Link,
 
-    /// Set up the coding agents on this machine
-    Setup {
-        /// claude, codex, antigravity, opencode (default: those found here)
-        agents: Vec<String>,
-        /// Remove what setup added
-        #[arg(long)]
-        undo: bool,
-        /// Show what would change
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Set up this machine: the board, a first project and the coding agents
+    Setup(setup::Setup),
     /// Start the web UI, live updates, chat sync and the MCP endpoint
     Up {
         #[arg(long, default_value = "127.0.0.1", env = "AGENTBOARD_HOST")]
@@ -339,7 +330,7 @@ enum Rule {
         /// always, claim, progress, done, release, takeover
         #[arg(long, default_value = "always")]
         on: String,
-        /// summary, link, review, approval, max-claims=N
+        /// summary, link, review, peer-review (by another person), approval, max-claims=N
         #[arg(long)]
         require: Option<String>,
         /// block, warn, guide
@@ -415,7 +406,15 @@ fn duration(s: &str) -> Result<Duration, String> {
 /// 3 means that a house rule blocks it. 4 means that a wait ended without a message. 1 is any other error.
 /// Scripts and agents rely on these codes.
 pub fn main() -> i32 {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // This is also how --help and --version arrive. A wrong option must not exit with 2, because that
+            // means "somebody else has the task".
+            e.print().ok();
+            return i32::from(e.use_stderr());
+        }
+    };
     match run(&cli) {
         Ok(code) => code,
         Err(e) => {
@@ -474,13 +473,13 @@ fn here(c: &Client) -> Result<Option<String>> {
 
 fn run(cli: &Cli) -> Result<i32> {
     let p = Paint::new();
+    // Skip this for hooks. They must be quick, and the program that they run is that copy itself.
+    if !matches!(cli.cmd, Some(Cmd::Hook { .. })) {
+        refresh_copy();
+    }
     let Some(cmd) = &cli.cmd else {
         return status(cli, &p, None, false);
     };
-    // Skip this for hooks. They must be quick, and the program that they run is that copy itself.
-    if !matches!(cmd, Cmd::Hook { .. }) {
-        refresh_copy();
-    }
     // Print an answer. With `--json` this is the JSON, and otherwise the text that the closure makes from it.
     let show = |v: &Value, f: &dyn Fn(&Value) -> String| {
         if cli.json { println!("{v:#}") } else { print!("{}", f(v)) }
@@ -603,6 +602,9 @@ fn run(cli: &Cli) -> Result<i32> {
                 }
             }
             eprintln!("agentboard: no answer yet; it will arrive as a message");
+            if cli.json {
+                println!("null");
+            }
             return Ok(4);
         }
         Cmd::Inbox { peek } => {
@@ -729,27 +731,30 @@ fn run(cli: &Cli) -> Result<i32> {
                 )
             });
         }
-        Cmd::Setup { agents, undo, dry_run } => return setup(&p, agents, *undo, *dry_run),
+        Cmd::Setup(s) => return s.run(cli.json, &p),
         Cmd::Up { host, port, url, name, detach } => {
-            if *detach {
-                return up_detached(&p, *port);
-            }
             if Config::load()?.hub.is_some() {
                 bail!(
                     "this machine uses a hub, which runs its own server (agentboard leave to go back to a local board)"
                 );
             }
-            let hub = url.is_some() || host != "127.0.0.1" && host != "localhost" && host != "::1";
-            let board = if hub {
+            if url.as_ref().is_some_and(|u| !u.starts_with("https://") && !u.starts_with("http://")) {
+                bail!("--url is the whole address that people open, such as https://agentboard.example.com");
+            }
+            let host = if host == "localhost" { "127.0.0.1".into() } else { host.clone() };
+            let o = server::Options { host, port: *port, url: url.clone(), name: name.clone() };
+            if *detach {
+                return up_detached(&p, &o);
+            }
+            let board = if o.hub() {
                 std::sync::Arc::new(crate::core::Board::open(&config::home())?)
             } else {
                 Client::open_as(Kind::Human, Duration::from_secs(20))?.local().context("no local board")?.clone()
             };
-            let host = if host == "localhost" { "127.0.0.1".into() } else { host.clone() };
-            if !hub {
+            if !o.hub() {
                 eprintln!("agentboard open signs you in; Ctrl+C stops it");
             }
-            server::serve(board, server::Options { host, port: *port, url: url.clone(), name: name.clone() })?;
+            server::serve(board, o)?;
         }
         Cmd::Down => {
             let was = server::shut_down()?;
@@ -758,14 +763,25 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Open { print } => {
             let c = Client::open()?;
             let link = match c.local() {
-                None => Config::load()?.hub.map(|h| h.url).unwrap_or_default(),
+                None => {
+                    let url = Config::load()?.hub.map(|h| h.url).unwrap_or_default();
+                    // Without a person's key on this machine, there is only the sign-in page to show.
+                    match c.call("login.code", json!({})) {
+                        Ok(v) => format!("{url}/#/open/{}", v["code"].as_str().unwrap_or("")),
+                        Err(e) if e.code == "forbidden" => {
+                            println!("Sign in there with your own key: this machine has a key for agents only.");
+                            url
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 Some(board) => {
                     if !server::running() {
                         server::start_in_background(None)?;
                         wait_for_server()?;
                     }
                     let info =
-                        server::info().context("the server did not start; see agentboard.log in ~/.agentboard")?;
+                        server::info().context("the server stopped again; see agentboard.log in the board's folder")?;
                     server::login_link(board, &c.actor.person, info["local"].as_str().unwrap_or(""))?
                 }
             };
@@ -775,7 +791,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 open_browser(&link);
             }
         }
-        Cmd::Doctor => return doctor(&p),
+        Cmd::Doctor => return doctor(cli, &p),
         Cmd::Demo { port, no_open } => demo::run(*port, !*no_open)?,
         Cmd::Mcp => mcp::stdio()?,
         Cmd::Hook { agent, mode } => {
@@ -790,9 +806,7 @@ fn run(cli: &Cli) -> Result<i32> {
             return Ok(r.code);
         }
         Cmd::Healthz { port } => {
-            let http: ureq::Agent =
-                ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).build().into();
-            http.get(format!("http://127.0.0.1:{port}/healthz")).call()?;
+            return Ok(if http::healthy(&format!("http://127.0.0.1:{port}"), Duration::from_secs(3)) { 0 } else { 1 });
         }
     }
     Ok(0)
@@ -901,6 +915,16 @@ fn status(cli: &Cli, p: &Paint, project: Option<String>, all: bool) -> Result<i3
     Ok(0)
 }
 
+/// The repos to put in a project, with their addresses: the named ones, or else the one you are in.
+pub fn repos_for_project(named: &[String]) -> Result<Vec<(String, Option<String>)>> {
+    let at = config::repo_at(&std::env::current_dir()?);
+    if named.is_empty() {
+        return Ok(at.into_iter().collect());
+    }
+    let url = |r: &str| at.as_ref().filter(|a| a.0 == r).and_then(|a| a.1.clone());
+    Ok(named.iter().map(|r| (r.clone(), url(r))).collect())
+}
+
 fn project(cli: &Cli, p: &Paint, x: &Project) -> Result<()> {
     let c = Client::open()?;
     match x {
@@ -930,12 +954,7 @@ fn project(cli: &Cli, p: &Paint, x: &Project) -> Result<()> {
                 params["github"] = json!(g);
             }
             c.call("project.save", params)?;
-            let at = config::repo_at(&std::env::current_dir()?);
-            let repos: Vec<(String, Option<String>)> = if repo.is_empty() {
-                at.into_iter().collect()
-            } else {
-                repo.iter().map(|r| (r.clone(), at.as_ref().filter(|a| a.0 == *r).and_then(|a| a.1.clone()))).collect()
-            };
+            let repos = repos_for_project(repo)?;
             for (name, url) in &repos {
                 c.call("repo.save", json!({"name": name, "project": id, "url": url}))?;
             }
@@ -1056,8 +1075,12 @@ fn key(cli: &Cli, p: &Paint, x: &Key) -> Result<()> {
             }
             println!("{}\n", v["token"].as_str().unwrap_or(""));
             eprintln!(
-                "Shown only once: anyone who has it acts as you{}. Cloud agents: https://github.com/petroud/agentboard/blob/main/docs/cloud-agents.md",
-                if *human { "" } else { "r agent" }
+                "Shown only once. {}",
+                if *human {
+                    "Anyone who has it acts as you. Paste it on the board's sign-in page, or into agentboard join on another computer."
+                } else {
+                    "Anyone who has it acts as your agent. How to connect a cloud agent: https://github.com/petroud/agentboard/blob/main/docs/cloud-agents.md"
+                }
             );
         }
         Key::Revoke { id } => {
@@ -1069,12 +1092,20 @@ fn key(cli: &Cli, p: &Paint, x: &Key) -> Result<()> {
 }
 
 /// Ask the person something. The question goes to stderr, so that stdout has only the answer of the command.
-fn ask_line(question: &str) -> Result<String> {
+pub fn ask_line(question: &str) -> Result<String> {
     eprint!("{question}");
     std::io::stderr().flush()?;
     let mut s = String::new();
     std::io::stdin().read_line(&mut s)?;
     Ok(s.trim().to_string())
+}
+
+/// Ask for a key or a token. A terminal does not show it, because screens are shared and recorded.
+fn ask_secret(what: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        return ask_line(&format!("{what}: "));
+    }
+    Ok(rpassword::prompt_password(format!("{what} (hidden while you paste it): "))?.trim().to_string())
 }
 
 fn connect(p: &Paint, kind: &str) -> Result<()> {
@@ -1090,7 +1121,7 @@ fn connect(p: &Paint, kind: &str) -> Result<()> {
                     "How to make the bot, step by step: https://github.com/petroud/agentboard/blob/main/docs/{kind}.md"
                 );
             }
-            ask_line("Bot token: ")?
+            ask_secret("Bot token")?
         }
     };
     if token.is_empty() {
@@ -1159,17 +1190,6 @@ fn channel(cli: &Cli, p: &Paint, x: &Channel) -> Result<()> {
     Ok(())
 }
 
-/// Whether this is an http address on this machine. For any other hub, the address must start with https.
-fn loopback(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match host.rsplit_once(':') {
-        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => host,
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-}
-
 /// Join a hub with an invite code, or with a key that the person already has.
 fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Option<&str>) -> Result<()> {
     // The person can give `join URL CODE` or the link of the invite, `join https://…/join#CODE`.
@@ -1178,7 +1198,7 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
         None => (url, None),
     };
     let base = base.trim_end_matches('/');
-    if !base.starts_with("https://") && !loopback(base) {
+    if !base.starts_with("https://") && !http::loopback(base) {
         bail!("a hub's address starts with https://: your keys would travel in the clear otherwise");
     }
     let mut c = Config::load()?;
@@ -1197,7 +1217,7 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
             eprintln!("Using the key in AGENTBOARD_KEY.");
             k
         }
-        (None, _) => ask_line("Invite code, or your key: ")?,
+        (None, _) => ask_secret("Invite code, or your key")?,
     };
     if code.is_empty() {
         bail!("the invite's code is missing: run agentboard join <url> and paste it");
@@ -1229,9 +1249,7 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
         None => handle.clone(),
     };
     let v = client::join(base, &code, &handle, &name)?;
-    let token = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    c.person = v["person"]["id"].as_str().map(String::from);
-    c.hub = Some(Hub { url: base.into(), human_token: token("human_token"), agent_token: token("agent_token") });
+    let c = setup::joined(base, &v);
     c.save()?;
     done(&c);
     Ok(())
@@ -1240,7 +1258,7 @@ fn join(p: &Paint, url: &str, code: Option<&str>, handle: Option<&str>, name: Op
 /// Copy this program to `~/.agentboard/bin` and return that path. Hooks run after every tool call, and `npx`
 /// is too slow for that. So the hooks call this copy. It also stays when npm removes its own copy. With
 /// `dry_run`, this only returns the path.
-fn stable_binary(dry_run: bool) -> Result<PathBuf> {
+pub fn stable_binary(dry_run: bool) -> Result<PathBuf> {
     let to = config::home().join("bin").join(if cfg!(windows) { "agentboard.exe" } else { "agentboard" });
     let me = std::env::current_exe()?;
     if dry_run || me == to {
@@ -1285,48 +1303,6 @@ fn version(v: &str) -> (Vec<u32>, bool, u32) {
     (numbers.split('.').map(|n| n.parse().unwrap_or(0)).collect(), pre.is_empty(), last)
 }
 
-fn setup(p: &Paint, ids: &[String], undo: bool, dry_run: bool) -> Result<i32> {
-    let found = agents::detect();
-    let ids: Vec<String> = if ids.is_empty() {
-        found.iter().filter(|d| d.found).map(|d| d.id.to_string()).collect()
-    } else {
-        ids.to_vec()
-    };
-    if ids.is_empty() {
-        println!("Found no coding agent here. Name one: agentboard setup claude, codex, antigravity or opencode");
-        println!("Anything else that speaks MCP can run: npx @petroud/agentboard mcp");
-        return Ok(1);
-    }
-    Client::open_as(Kind::Human, Duration::from_secs(20))?; // this creates the board if there is none
-    let options = agents::Options::new(stable_binary(dry_run || undo)?, dry_run);
-    let mut code = 0;
-    for id in &ids {
-        let name = found.iter().find(|d| d.id == id).map(|d| d.name.to_string()).unwrap_or_else(|| id.clone());
-        let r = if undo { agents::uninstall(id, &options) } else { agents::install(id, &options) };
-        match r {
-            Ok(changes) => {
-                println!("{} {}{}", p.green("OK"), p.bold(&name), if dry_run { " (nothing written)" } else { "" });
-                for c in changes {
-                    println!(
-                        "   {:<9} {}{}",
-                        c.what,
-                        c.path.display(),
-                        if c.note.is_empty() { String::new() } else { format!("  {}", c.note) }
-                    );
-                }
-            }
-            Err(e) => {
-                println!("{} {}: {e:#}", p.red("NO"), p.bold(&name));
-                code = 1;
-            }
-        }
-    }
-    if !undo && !dry_run && code == 0 {
-        println!("\nNew agent sessions are on the board from now on. See it: npx @petroud/agentboard open");
-    }
-    Ok(code)
-}
-
 /// Wait up to five seconds until a new server in the background answers.
 fn wait_for_server() -> Result<()> {
     for _ in 0..50 {
@@ -1337,17 +1313,24 @@ fn wait_for_server() -> Result<()> {
     }
     bail!("the server did not start; see {}", config::home().join("agentboard.log").display())
 }
-
-/// `agentboard up --detach`: start the server in the background.
-fn up_detached(p: &Paint, port: u16) -> Result<i32> {
+fn up_detached(p: &Paint, o: &server::Options) -> Result<i32> {
     if server::running() {
         println!("Already up. agentboard open shows it.");
         return Ok(0);
     }
-    Client::open_as(Kind::Human, Duration::from_secs(20))?;
-    server::start_in_background(Some(port))?;
+    if !o.hub() {
+        Client::open_as(Kind::Human, Duration::from_secs(20))?; // makes this person the owner of a new board
+    }
+    server::start_in_background(Some(o))?;
     wait_for_server()?;
     println!("{} up in the background; agentboard open shows it, agentboard down stops it", p.green("OK"));
+    if o.hub() {
+        // The server wrote the owner's link in its log, where nobody looks.
+        let url = server::info().and_then(|i| i["url"].as_str().map(String::from)).unwrap_or_default();
+        if let Some(text) = server::owner_wanted(&crate::core::Board::open(&config::home())?, &url)? {
+            println!("{text}");
+        }
+    }
     Ok(0)
 }
 
@@ -1376,36 +1359,64 @@ pub fn open_browser(link: &str) {
 
 /// Check the board, the agents on this machine and the chat channels, and print how to fix each problem.
 /// Returns 1 if there is a problem.
-fn doctor(p: &Paint) -> Result<i32> {
-    let mut bad = 0;
+fn doctor(cli: &Cli, p: &Paint) -> Result<i32> {
+    let mut checks: Vec<Value> = vec![];
     let mut line = |ok: bool, what: &str, fix: &str| {
-        if ok {
-            println!("{}  {what}", p.green("ok"));
-        } else {
-            bad += 1;
-            println!("{}  {what}\n    {}", p.red("no"), p.dim(fix));
-        }
+        let fix = Some(fix).filter(|f| !ok && !f.is_empty());
+        checks.push(json!({"ok": ok, "what": what, "fix": fix}));
     };
-    println!("agentboard {} · {}", env!("CARGO_PKG_VERSION"), config::home().display());
-    let c = match Client::open() {
-        Ok(c) => c,
-        Err(e) => {
-            line(false, &format!("the board: {e:#}"), "check the folder above, or set AGENTBOARD_HOME");
-            return Ok(1);
-        }
-    };
-    match c.call("people", json!({})) {
-        Ok(v) => line(
+    let board = Client::open();
+    match board.as_ref().map(|c| (c, c.call("people", json!({})))) {
+        Ok((c, Ok(v))) => line(
             true,
             &format!("the board answers ({} on it, you are {})", v.as_array().map_or(0, Vec::len), c.actor.person),
             "",
         ),
-        Err(e) => line(
+        Ok((c, Err(e))) => line(
             false,
             &format!("the board: {e}"),
-            "on a hub: is it up, and is your key still valid? (agentboard leave, then join again)",
+            if c.local().is_some() {
+                "check the folder above, or set AGENTBOARD_HOME"
+            } else {
+                "on a hub: is it up, and is your key still valid? (agentboard leave, then join again)"
+            },
         ),
+        Err(e) => line(false, &format!("the board: {e:#}"), "check the folder above, or set AGENTBOARD_HOME"),
     }
+    if let Ok(c) = &board {
+        check_agents(&mut line)?;
+        if c.local().is_some_and(|b| b.has_connectors()) {
+            line(server::running(), "chat sync is running", "agentboard up --detach");
+        }
+        for x in c.call("channels", json!({})).ok().as_ref().and_then(Value::as_array).into_iter().flatten() {
+            if let Some(e) = x["error"].as_str() {
+                let name = |k: &str| x[k].as_str().unwrap_or("");
+                line(
+                    false,
+                    &format!("{} {}: {e}", name("connector"), name("name")),
+                    &format!("agentboard channel test {}", x["id"]),
+                );
+            }
+        }
+    }
+    let ok = checks.iter().all(|c| c["ok"] == true);
+    let (version, home) = (env!("CARGO_PKG_VERSION"), config::home());
+    if cli.json {
+        println!("{:#}", json!({"ok": ok, "version": version, "folder": home, "checks": checks}));
+        return Ok(if ok { 0 } else { 1 });
+    }
+    println!("agentboard {version} · {}", home.display());
+    for c in &checks {
+        println!("{}  {}", if c["ok"] == true { p.green("ok") } else { p.red("no") }, c["what"].as_str().unwrap_or(""));
+        if let Some(fix) = c["fix"].as_str() {
+            println!("    {}", p.dim(fix));
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
+/// The part of `doctor` about the coding agents on this machine.
+fn check_agents(line: &mut dyn FnMut(bool, &str, &str)) -> Result<()> {
     let options = agents::Options::new(stable_binary(true)?, true);
     for d in agents::detect().iter().filter(|d| d.found) {
         let s = agents::status(d.id, &options);
@@ -1418,24 +1429,10 @@ fn doctor(p: &Paint) -> Result<i32> {
             line(true, &format!("{} is set up", d.name), "");
         }
         for problem in &s.problems {
-            line(false, problem, &fix);
+            line(false, problem, ""); // each of them says what to do
         }
     }
-    if let Some(b) = c.local()
-        && b.has_connectors()
-    {
-        line(server::running(), "chat sync is running", "agentboard up --detach");
-    }
-    for x in c.call("channels", json!({})).ok().as_ref().and_then(Value::as_array).into_iter().flatten() {
-        if let Some(e) = x["error"].as_str() {
-            line(
-                false,
-                &format!("{} {}: {e}", x["connector"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or("")),
-                "agentboard channel test",
-            );
-        }
-    }
-    Ok(if bad == 0 { 0 } else { 1 })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1449,17 +1446,5 @@ mod tests {
             assert!(version(pair[1]) > version(pair[0]), "{pair:?}");
         }
         assert_eq!(version("0.1.0\n"), version("0.1.0"));
-    }
-
-    #[test]
-    fn only_this_machine_may_go_without_https() {
-        for yes in ["http://127.0.0.1:2627", "http://localhost", "http://[::1]:80/x"] {
-            assert!(loopback(yes), "{yes}");
-        }
-        for no in
-            ["http://localhost.example", "http://127.0.0.1.example:80", "http://localhost@evil.example", "http://hub"]
-        {
-            assert!(!loopback(no), "{no}");
-        }
     }
 }

@@ -10,10 +10,13 @@ mod config;
 mod connect;
 mod core;
 mod demo;
+mod docker;
 mod hook;
+mod http;
 mod mcp;
 mod render;
 mod server;
+mod setup;
 
 fn main() {
     // `println!` panics if the reader of a pipe stops early, as in `agentboard log | head`. In that case, end

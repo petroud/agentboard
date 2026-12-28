@@ -237,7 +237,7 @@ pub fn channel_test(b: &Board, p: &Value) -> OpResult {
     })?;
     let (kind, external) = row.ok_or_else(|| not_found(format!("no channel {id}")))?;
     let card = Card {
-        headline: "🎟 Agent Board is connected".into(),
+        headline: "👋 Agent Board is connected".into(),
         subject: "What agents and people say on the board shows up here".into(),
         footer: "Reply in a thread to answer. To link your account, run agentboard link".into(),
         url: b.public_url(),

@@ -130,7 +130,11 @@ pub fn task(s: &str) -> OpResult<String> {
     let s = s.trim();
     let digits = s.strip_prefix('#').unwrap_or(s);
     if !digits.is_empty() && digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(format!("#{}", digits.trim_start_matches('0')));
+        let number = digits.trim_start_matches('0');
+        if number.is_empty() {
+            return Err(invalid("issue numbers start at 1"));
+        }
+        return Ok(format!("#{number}"));
     }
     let mut out = String::new();
     for ch in s.chars() {

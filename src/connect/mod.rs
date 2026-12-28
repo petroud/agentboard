@@ -192,13 +192,9 @@ impl Http {
         // Discord's rules ask for a user agent of the form "DiscordBot (url, version)".
         let product = if service == "Discord" { "DiscordBot" } else { "agentboard" };
         let version = env!("CARGO_PKG_VERSION");
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .user_agent(format!("{product} (https://github.com/petroud/agentboard, {version})"))
-            .build();
+        let name = format!("{product} (https://github.com/petroud/agentboard, {version})");
         Http {
-            agent: config.into(),
+            agent: crate::http::client(base, Duration::from_secs(20), Some(name)),
             service,
             base: base.trim_end_matches('/').to_string(),
             token: token.trim().to_string(),

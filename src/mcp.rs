@@ -23,6 +23,8 @@ pub trait Host {
     fn call(&self, op: &str, params: Value) -> OpResult;
     /// The person the agent works for.
     fn person(&self) -> String;
+    /// The session of the agent, if the board knows it.
+    fn session(&self) -> Option<String>;
     /// The client told us which agent it is, so start its session.
     fn begin(&mut self, client: &str);
     /// The repo where the agent works. It applies to tasks that the agent names without a repo.
@@ -217,9 +219,11 @@ fn inbox(host: &dyn Host, idle: bool) -> Option<String> {
     Some(as_tools(&render::for_agent(list, &host.person())))
 }
 
-/// Whom the text is for: an agent of this person, in a session that the board may not know.
+/// Whom the text is for.
 fn reader(host: &dyn Host) -> crate::core::Actor {
-    crate::core::Actor::new(&host.person(), crate::core::Kind::Agent, "mcp")
+    let mut a = crate::core::Actor::new(&host.person(), crate::core::Kind::Agent, "mcp");
+    a.session = host.session();
+    a
 }
 
 /// Change the hints in a message from commands to tools, because an agent over MCP uses tools.
@@ -347,6 +351,9 @@ impl Host for Stdio {
     }
     fn person(&self) -> String {
         self.client.actor.person.clone()
+    }
+    fn session(&self) -> Option<String> {
+        self.client.actor.session.clone()
     }
     fn begin(&mut self, client: &str) {
         self.client.actor.agent = Some(client.to_string());

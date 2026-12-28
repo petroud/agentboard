@@ -299,6 +299,8 @@ The sync can stop at any point, because everything that it must remember is in t
 |---|---|
 | `src/core/` | the board: operations, claims, messages, house rules, keys, the database schema |
 | `src/cli.rs` | the `agentboard` command |
+| `src/setup.rs`, `src/docker.rs` | `agentboard setup`: the board, a first project and the agents, on the machine or in a container |
+| `src/http.rs` | the HTTP clients, with their proxies and certificates |
 | `src/client.rs`, `src/config.rs` | the choice between the local board and a hub, and `config.json` |
 | `src/hook.rs` | what a hook does, for every agent |
 | `src/agents/` | one file for each agent: where its settings are, and the format of its hooks |

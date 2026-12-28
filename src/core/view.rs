@@ -265,7 +265,7 @@ pub fn event(r: &Row) -> Sql<Value> {
 pub fn claim_history(c: &Connection, repo: &str, task: &str) -> Sql<Vec<Value>> {
     rows(
         c,
-        "SELECT * FROM events WHERE claim IN (SELECT id FROM claims WHERE repo = ?1 AND task = ?2 COLLATE NOCASE)
+        "SELECT * FROM events WHERE claim IN (SELECT id FROM claims WHERE repo = ?1 COLLATE NOCASE AND task = ?2 COLLATE NOCASE)
          ORDER BY id DESC LIMIT 5",
         [repo, task],
         event,

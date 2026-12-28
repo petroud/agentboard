@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::hook::{Call, Event};
+pub use codex::EVERYDAY as CODEX_EVERYDAY;
 use files::Plan;
 
 /// The skill. An agent loads it when it needs more than the briefing.
@@ -71,6 +72,8 @@ pub struct Status {
 pub struct Options {
     pub binary: PathBuf,
     pub dry_run: bool,
+    /// Let Codex use the board without asking. Only for a person who said yes to that.
+    pub codex_rule: bool,
     home: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
@@ -93,6 +96,7 @@ impl Options {
         Options {
             binary,
             dry_run,
+            codex_rule: false,
             home: home.into(),
             claude: home.join(".claude"),
             codex: home.join(".codex"),
@@ -235,6 +239,11 @@ fn on_path(command: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
     std::env::split_paths(&path).any(|d| names.iter().any(|ext| d.join(format!("{command}{ext}")).is_file()))
 }
 
+/// The file for Codex's rule, when there is none yet: a reason to offer it.
+pub fn missing_codex_rule(o: &Options) -> Option<PathBuf> {
+    codex::missing_rule(o)
+}
+
 /// Look for each agent on this machine.
 pub fn detect() -> Vec<Detected> {
     detect_in(&Options::new(PathBuf::new(), true), &|k| std::env::var(k).ok())
@@ -283,32 +292,12 @@ pub fn status(id: &str, o: &Options) -> Status {
         Err(e) => s.problems.push(format!("{e:#}")),
     }
     if s.installed && !o.binary.exists() {
-        s.problems.push(format!("{} is missing, so the hooks do nothing", o.binary.display()));
+        s.problems.push(format!("{} is missing, so the hooks do nothing: run setup again", o.binary.display()));
     }
     if s.installed {
         s.problems.extend((a.problems)(o));
     }
     s
-}
-
-/// The command or config that connects an agent on another machine to the board at `url`. The key is in the
-/// environment variable `AGENTBOARD_KEY`. For an unknown `id`, this returns the general form of the config.
-#[allow(dead_code)] // only the tests use it
-pub fn cloud_snippet(id: &str, url: &str) -> String {
-    let url = format!("{}/mcp", url.trim_end_matches('/').trim_end_matches("/mcp"));
-    match id {
-        "claude" => format!(
-            "claude mcp add --transport http agentboard {url} --header \"Authorization: Bearer $AGENTBOARD_KEY\""
-        ),
-        "codex" => format!("codex mcp add agentboard --url {url} --bearer-token-env-var AGENTBOARD_KEY"),
-        "antigravity" => format!("agy mcp add -H \"Authorization: Bearer $AGENTBOARD_KEY\" agentboard {url}"),
-        "opencode" => format!(
-            "{{\n  \"mcp\": {{\n    \"agentboard\": {{\n      \"type\": \"remote\",\n      \"url\": \"{url}\",\n      \"oauth\": false,\n      \"headers\": {{ \"Authorization\": \"Bearer {{env:AGENTBOARD_KEY}}\" }}\n    }}\n  }}\n}}"
-        ),
-        _ => format!(
-            "{{\n  \"mcpServers\": {{\n    \"agentboard\": {{\n      \"type\": \"http\",\n      \"url\": \"{url}\",\n      \"headers\": {{ \"Authorization\": \"Bearer ${{AGENTBOARD_KEY}}\" }}\n    }}\n  }}\n}}"
-        ),
-    }
 }
 
 /// The lines for the agent's own instructions file. The hooks bring the full briefing at the start of a

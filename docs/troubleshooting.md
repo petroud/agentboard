@@ -118,9 +118,9 @@ Your original file is next to the changed one, as `<file>.agentboard-backup`.
 |---|---|---|
 | `can't listen on 127.0.0.1:2627: Address already in use` | another program has the port, or the board is up already | `agentboard open` if it is the board. Otherwise `agentboard up --port 2700` |
 | `'my-server' is not an IP address` | `--host` takes an address of this machine | use `--host 0.0.0.0`, and put the name in `--url` |
-| `the server did not start; see …` | the reason is in the log file that it names | read the last lines of that file. If this machine joined a hub, there is no local server to start |
-| `up --detach` ignores `--host`, `--url` or `--name` | in the background, it passes on only `--port` | set `AGENTBOARD_HOST`, `AGENTBOARD_URL` and `AGENTBOARD_NAME`, or run it without `--detach` |
-| `agentboard down` says `Nothing was running`, but it runs | a proxy variable is set. See [Proxies](#proxies-and-certificates) | `NO_PROXY=127.0.0.1 agentboard down` |
+| `the server did not start; see …` | the reason is in the log file that it names | read the last lines of that file |
+| `this machine uses a hub, which runs its own server` | you ran `agentboard up`, but this machine joined a hub | `agentboard open` shows that board. `agentboard leave` goes back to your own |
+| `--url is the whole address that people open` | `https://` is missing | write the full address, such as `https://agentboard.example.com` |
 | the sign-in link does not work | it works once, for 2 minutes | run `agentboard open` again |
 | `this board belongs to another account on this computer` | another user of this machine started it | run your own with another `--port`, or use a hub |
 | the page looks wrong or has no colors | the browser is too old | see [Browsers](compatibility.md#browsers) |
@@ -134,7 +134,6 @@ Your original file is next to the changed one, as `<file>.agentboard-backup`.
 | `it answered HTTP 502 without JSON` | the proxy answered instead of the hub | make sure that the hub runs and that the proxy has the right port |
 | `it answered HTTP 413 without JSON` | the request is larger than 256 KB | send a link instead of the text |
 | `this board does not answer to that name; start it with --url` | the name in the request is not the name in `--url` | set `--url` to the address that people type, with `https://`. Let the proxy pass on the `Host` header |
-| the invite link has no `https://` | `--url` had none | start the hub with the full address |
 | `sign in, or send a valid key` | your key was revoked, or it is older than a year | run `agentboard leave`, then `agentboard join <url>` with a new key or invite |
 | `this invite is not valid any more` | someone used it, or it is too old | ask for a new one |
 | `'ada' is already on this board` | the handle is taken | choose another one with `--handle`. If you are Ada, join with your key and without an invite |
@@ -142,22 +141,21 @@ Your original file is next to the changed one, as `<file>.agentboard-backup`.
 | `this machine is on … already` | it joined another hub | `agentboard leave` first |
 | `this board is only on this machine` | you invited someone to a local board | [run a hub](hub.md) and invite them there |
 | nobody has the first invite | the hub prints it in its log | restart the hub. It prints a new one as long as nobody has joined |
-| each prompt takes about 12 seconds longer | the hub does not answer at all, for example because a VPN is off. The hooks wait for it | connect the VPN, or bring the hub back. When it refuses connections, there is no wait |
+| each prompt takes 4 seconds longer | the hub does not answer at all, for example because a VPN is off. The hooks wait for it | connect the VPN, or bring the hub back. When it refuses connections, there is no wait |
 
 ## Proxies and certificates
 
-`agentboard` uses the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, and the exceptions in `NO_PROXY`.
+`agentboard` uses the proxy in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, and the exceptions in `NO_PROXY`. It never uses a proxy for a board on your own machine.
 
 | You see | Why | What to do |
 |---|---|---|
-| `open` says that the server did not start, or `down` says that nothing was running | the program asks its own server on `127.0.0.1` through the proxy | add `127.0.0.1` to `NO_PROXY`. `localhost` is not sufficient |
 | `HTTPS_PROXY is set, but Node … can't use it` | this version of Node ignores proxies | use Node 24.5 or newer, or the [install script](cli.md#install) |
 | `invalid peer certificate: UnknownIssuer` | the certificate is from a private authority, or a company proxy replaces certificates | see below |
 
-`agentboard` accepts only certificates from public authorities. The list is built into the program, and
-no setting adds to it. A hub needs a certificate that browsers accept without a change, for example
-from Let's Encrypt. If a company proxy replaces certificates, ask for an exception for the address of the hub,
-`slack.com` or `discord.com`.
+`agentboard` accepts certificates from public authorities. The list is built into the program. If your company has
+its own authority, or a proxy that replaces certificates, set `SSL_CERT_FILE` to a file in PEM format with the
+certificates to trust. `agentboard` then uses this file instead of its list, as `curl` and other programs do. The
+setting must also reach your coding agents, so put it in your shell's profile.
 
 ## The board file
 
@@ -170,6 +168,17 @@ from Let's Encrypt. If a company proxy replaces certificates, ask for an excepti
 | `file is not a database` | the file is damaged | restore a [copy](hub.md#back-up-the-board) |
 | `the board's database said: …` | SQLite has a problem, such as a full disk | free some space and try again |
 | you have two boards | the program ran with two home folders, for example on Windows and in WSL, or with `sudo` | choose one folder with `AGENTBOARD_HOME`, or run a hub |
+
+## Docker
+
+| You see | Why | What to do |
+|---|---|---|
+| `there is no docker command here` | Docker is not installed, or not in your `PATH` | install Docker, or run setup without `--docker` |
+| `Docker does not answer` | Docker is not running, or your account must not use it | start Docker. On Linux, your account must be in the group `docker` |
+| `port is already allocated` or `address already in use` | another program has port 2627 | `agentboard setup --docker --port 2700` |
+| `a board is up on this machine already` | you started a board with `agentboard up` or `open` | `agentboard down`, then run setup again |
+| `this board has people already, so join it with your key` | the volume has a board from before, and this machine left it | `agentboard join http://localhost:2627`, with your key |
+| `a container named agentboard is here already, and setup did not make it` | you started it another way | `agentboard join` with its address, or remove that container |
 
 ## MCP
 

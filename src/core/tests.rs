@@ -79,6 +79,7 @@ fn a_task_has_one_holder_however_it_is_written() {
     }
     let e = b.err(&bob, "claim", json!({"repo": "WEB", "task": "#123", "what": "x"}));
     assert_eq!(e.code, "taken", "a repo's name does not depend on case");
+    assert_eq!(b.err(&ada, "claim", web("#0")).code, "invalid", "there is no issue 0");
     // Another session of the same person can't claim it either.
     assert_eq!(b.err(&b.agent("ada", "a2", "web"), "claim", web("#123")).code, "taken");
     b.ok(&ada, "done", t("#123", json!({"summary": "x"})));
@@ -504,6 +505,54 @@ fn a_browsers_cookie_is_not_a_key() {
     let key = b.ok(&human("ada"), "credential.issue", json!({"kind": "human"}));
     assert!(b.0.authenticate_browser(key["token"].as_str().unwrap()).is_none());
     assert_eq!(b.err(&human("ada"), "send", json!({"text": format!("see {cookie}")})).code, "invalid");
+}
+
+#[test]
+fn a_sign_in_code_works_once_and_not_for_long() {
+    let b = Team::new();
+    let code = |p: &str| b.ok(&human(p), "login.code", json!({}))["code"].as_str().unwrap().to_string();
+    assert_eq!(b.err(&b.agent("ada", "a", "web"), "login.code", json!({})).code, "forbidden");
+    let ada = code("ada");
+    let wrong = [ada.replace("ada.", "bob."), "ada.".into(), "ada.%".into(), "ada".into(), String::new()];
+    assert!(wrong.iter().all(|c| b.0.use_login_code(c).is_none()));
+    assert_eq!(b.0.use_login_code(&ada).as_deref(), Some("ada"), "a wrong guess does not use it up");
+    assert_eq!(b.0.use_login_code(&ada), None);
+    // Codes of different people don't get in each other's way, and a new one replaces the old one.
+    let (first, second, bob) = (code("ada"), code("ada"), code("bob"));
+    assert_eq!(b.0.use_login_code(&first), None);
+    b.ok(&human("ada"), "person.remove", json!({"id": "bob"}));
+    assert_eq!(b.0.use_login_code(&bob), None);
+    b.sql(&format!("UPDATE meta SET value = substr(value, 1, 65) || {} WHERE key = 'login:ada'", now() - 1));
+    assert_eq!(b.0.use_login_code(&second), None);
+}
+
+#[test]
+fn a_member_revokes_only_their_own_invites() {
+    let b = Team::new();
+    let invite = |p: &str| b.ok(&human(p), "invite.create", json!({}))["invite"]["id"].clone();
+    let (ada, bob, other) = (invite("ada"), invite("bob"), invite("bob"));
+    assert_eq!(b.err(&human("bob"), "invite.revoke", json!({"id": ada})).code, "forbidden");
+    b.ok(&human("bob"), "invite.revoke", json!({"id": bob}));
+    b.ok(&human("ada"), "invite.revoke", json!({"id": other}));
+    assert_eq!(b.err(&human("bob"), "invite.revoke", json!({"id": 999})).code, "not_found");
+}
+
+#[test]
+fn many_can_be_the_first_on_a_new_board() {
+    for _ in 0..10 {
+        let home = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..30).map(|_| s.spawn(|| Board::open(home.path()).map(|_| ()))).collect();
+            for one in all {
+                one.join().unwrap().unwrap();
+            }
+        });
+    }
+}
+
+#[test]
+fn an_invites_code_does_not_look_like_an_option() {
+    assert!((0..2000).all(|_| !random_token(3).starts_with('-')));
 }
 
 #[test]

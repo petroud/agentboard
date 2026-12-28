@@ -674,7 +674,7 @@ fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
             Some(("done", _)) => format!("✅ {who} finished {key}"),
             Some(("released", s)) if s.starts_with("taken over by") => format!("🔁 {key} was {s}"),
             Some(("released", _)) => format!("↩️ {who} put {key} back"),
-            _ => format!("🎟 {who} claimed {key}"),
+            _ => format!("🛠️ {who} claimed {key}"),
         },
         "update" => format!("📝 {who}"),
         "reply" => format!("💬 {who}"),
@@ -757,7 +757,8 @@ fn inbound(board: &Board, c: &dyn Connector, ch: &Channel, out: &mut Report) -> 
                 params![cursor, now(), healed, ch.id, ch.external],
             )?;
             db.execute("UPDATE connectors SET error = NULL WHERE kind = ?1 AND error IS NOT NULL", [c.kind()])?;
-            if healed { changed(db, ch.project.as_deref(), None) } else { Ok(()) }
+            // The first time, the web UI still says "not used yet".
+            if healed || ch.last_ok.is_none() { changed(db, ch.project.as_deref(), None) } else { Ok(()) }
         })?;
     }
     Ok(())

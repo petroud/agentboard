@@ -95,6 +95,21 @@ impl Board {
     }
 
     /// Sign a browser out. Its token stops working.
+    /// The person that a code from [`login_code`] is for. A code works once. A wrong guess does not use it up.
+    pub fn use_login_code(&self, code: &str) -> Option<String> {
+        let (person, secret) = code.split_once('.')?;
+        self.tx(|c| {
+            let used = c.execute(
+                "DELETE FROM meta WHERE key = 'login:' || ?1 AND value LIKE ?2 || ' %'
+                   AND CAST(substr(value, 66) AS INTEGER) > ?3 AND EXISTS (SELECT 1 FROM people WHERE id = ?1 AND removed = 0)",
+                params![person, sha256(secret), now()],
+            )?;
+            Ok((used > 0).then(|| person.to_string()))
+        })
+        .ok()
+        .flatten()
+    }
+
     pub fn revoke_token(&self, token: &str) {
         let hash = sha256(token);
         self.tx(|c| Ok(c.execute("UPDATE credentials SET revoked = 1 WHERE hash = ?1", [hash])?)).ok();
@@ -103,10 +118,11 @@ impl Board {
     /// What the join page shows before a person joins. `None` if the invite no longer works.
     pub fn invite_info(&self, code: &str) -> Option<Value> {
         self.read(|c| {
-            Ok(open_invite(c, code)?.map(|i| {
-                json!({"invited_by": i.created_by, "role": i.role, "expires": i.expires,
-                    "board": meta(c, "name").unwrap_or_else(|| "Agent Board".into())})
-            }))
+            let Some(i) = open_invite(c, code)? else { return Ok(None) };
+            let name: Option<String> =
+                c.query_row("SELECT name FROM people WHERE id = ?1", [&i.created_by], |r| r.get(0)).optional()?;
+            Ok(Some(json!({"invited_by": name.unwrap_or(i.created_by), "role": i.role, "expires": i.expires,
+                "board": meta(c, "name").unwrap_or_else(|| "Agent Board".into())})))
         })
         .ok()
         .flatten()
@@ -300,7 +316,23 @@ pub fn invite_create(c: &Connection, a: &Actor, role: &str, p: &Value, url: Opti
         "command": format!("npx @petroud/agentboard join {base}"), "code": code}))
 }
 
-pub fn invite_revoke(c: &Connection, a: &Actor, id: i64) -> OpResult {
+/// A code that signs its person in to the web UI once, within two minutes. `agentboard open` puts it in a link.
+pub fn login_code(c: &Connection, a: &Actor) -> OpResult {
+    let secret = random_token(24);
+    c.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('login:' || ?1, ?2)",
+        params![a.person, format!("{} {}", sha256(&secret), now() + 120)],
+    )?;
+    Ok(json!({"code": format!("{}.{secret}", a.person)}))
+}
+
+/// People can revoke the invites that they made. An owner can revoke every invite.
+pub fn invite_revoke(c: &Connection, a: &Actor, role: &str, id: i64) -> OpResult {
+    let by: Option<String> =
+        c.query_row("SELECT created_by FROM invites WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    if role != "owner" && by.is_some_and(|by| by != a.person) {
+        return Err(forbidden("only an owner can revoke an invite that someone else made"));
+    }
     if c.execute("UPDATE invites SET revoked = 1 WHERE id = ?1", [id])? == 0 {
         return Err(not_found(format!("no invite {id}")));
     }

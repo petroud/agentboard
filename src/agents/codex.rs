@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use super::files::{Block, Plan, read, read_json};
+use super::files::{Block, MARK, Plan, read, read_json};
 use super::{Agent, Options, Reply, SKILL, groups, instructions, text};
 use crate::hook::{Call, Event};
 
@@ -30,8 +30,7 @@ pub const AGENT: Agent = Agent {
     finds_agentboard: false,
 };
 
-/// The board is outside the folders where Codex lets commands write. Setup does not change what Codex allows.
-/// docs/agents.md has a rule for people who want that.
+/// The board is outside the folders where Codex lets commands write. A person can change that with [`rule`].
 const SANDBOX: &str = "\nYour sandbox keeps commands away from the board. If `agentboard` can't open or reach it, ask to run that command outside the sandbox.\n";
 
 const APPROVE: &str =
@@ -43,8 +42,49 @@ fn hooks_json(o: &Options) -> PathBuf {
 fn config_toml(o: &Options) -> PathBuf {
     o.codex.join("config.toml")
 }
+fn rule_file(o: &Options) -> PathBuf {
+    o.codex.join("rules").join("agentboard.rules")
+}
 fn skill(o: &Options) -> PathBuf {
     o.home.join(".agents").join("skills").join("agentboard").join("SKILL.md")
+}
+
+/// What an agent needs for its own work. Commands that decide something for people (`approve`,
+/// `rule`, `key`, `setup` and so on) are left out, so Codex keeps asking about those.
+pub const EVERYDAY: [&str; 13] = [
+    "status", "check", "claim", "progress", "done", "release", "review", "send", "ask", "inbox", "show", "log",
+    "people",
+];
+
+/// <https://learn.chatgpt.com/docs/agent-configuration/rules>
+fn rule(o: &Options) -> String {
+    let mut programs = vec!["agentboard"];
+    programs.extend(o.binary.to_str());
+    format!(
+        "# https://{MARK}
+# Lets Codex run these commands outside its sandbox without asking, so that they reach the board.
+# `agentboard setup codex --codex-rule` wrote this file, and `agentboard setup codex --undo` removes it.
+prefix_rule(
+    pattern = [
+        {},
+        {},
+    ],
+    decision = \"allow\",
+    justification = \"The shared work board\",
+)
+",
+        json!(programs),
+        json!(EVERYDAY),
+    )
+}
+
+fn has_rule(o: &Options) -> bool {
+    read(&rule_file(o)).ok().flatten().is_some_and(|t| t.contains(MARK))
+}
+
+/// Where the rule would go, when there is no such file yet.
+pub fn missing_rule(o: &Options) -> Option<PathBuf> {
+    Some(rule_file(o)).filter(|f| !f.exists())
 }
 
 /// Our hooks, by event. The command must stay the same after an update, because Codex asks the person to
@@ -126,6 +166,10 @@ fn install(plan: &mut Plan, o: &Options) -> Result<()> {
     }
     let agents = o.codex.join("AGENTS.md");
     Block(&instructions(o)).install(plan, &agents, "")?;
+    // One that is there already is kept in step with where the program is.
+    if o.codex_rule || has_rule(o) {
+        plan.own(&rule_file(o), &rule(o), "")?;
+    }
     plan.own(&skill(o), SKILL, "")
 }
 
@@ -136,8 +180,7 @@ fn install_json(plan: &mut Plan, o: &Options) -> Result<()> {
     let mut doc = doc.map_or_else(|| super::json::Doc::parse(""), Ok)?;
     let ours = groups::present(&doc.value(), AGENT.id);
     groups::sync(&mut doc, &path, AGENT.id, &hooks(o))?;
-    let note = if before.as_deref() == Some(doc.text()) { "" } else { APPROVE };
-    plan.edit(&path, before, doc.text().into(), ours, note);
+    plan.edit(&path, before, doc.text().into(), ours, "");
     Ok(())
 }
 
@@ -178,8 +221,7 @@ fn install_toml(plan: &mut Plan, o: &Options) -> Result<()> {
         groups.push(group);
     }
     let after = doc.to_string();
-    let note = if before == after { "" } else { APPROVE };
-    plan.edit(&path, Some(before), after, ours, note);
+    plan.edit(&path, Some(before), after, ours, "");
     Ok(())
 }
 
@@ -187,6 +229,7 @@ fn uninstall(plan: &mut Plan, o: &Options) -> Result<()> {
     groups::uninstall(plan, &hooks_json(o), AGENT.id)?;
     uninstall_toml(plan, &config_toml(o))?;
     Block::uninstall(plan, &o.codex.join("AGENTS.md"))?;
+    plan.disown(&rule_file(o))?;
     plan.disown(&skill(o))
 }
 

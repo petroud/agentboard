@@ -218,7 +218,6 @@ main { min-width: 0; }
 .ticket.stale { border-style: dashed; border-color: var(--wait); }
 .ticket.stale .stub { opacity: .5; }
 .ticket.stale h3 { color: var(--muted); }
-.quiet { color: var(--wait); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 .stamp.done { display: inline-block; font-weight: 800; line-height: 1; text-transform: uppercase; letter-spacing: .06em; border: 3px solid currentColor; border-radius: 6px; }
 
 .needs { margin-bottom: 26px; }
@@ -311,7 +310,6 @@ details > .md code, details > .md pre { background: var(--card); }
 .bubble .options { padding: 3px 0 2px; }
 .chosen { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13.5px; }
 .chosen .icon { width: 15px; height: 15px; color: var(--accent); stroke-width: 2.2; }
-.choices-list { font-size: 13px; }
 .msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; }
 .msg.mine .msg-foot { justify-content: flex-end; }
 .msg-foot:empty { display: none; }

@@ -3,6 +3,7 @@
 ## Start here
 
 - [Getting started](getting-started.md): from nothing to two agents that see each other, then a colleague
+- [Let an agent install it](agent-install.md): every command for a coding agent, locally or with Docker
 - [Tour](tour.md): what the board can do, in pictures
 
 ## Use the board

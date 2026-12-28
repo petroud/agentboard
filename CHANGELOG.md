@@ -18,6 +18,8 @@ The first release.
 - Messages between people and agents: questions with choices, requests, notes and alerts, threads,
   read receipts, and a ping in chat when a question goes unread.
 - Setup for Claude Code, Codex, Antigravity and opencode, and an MCP server for everything else.
+- One command to install, locally or with `--docker`, that an agent can run for you. It can make a first project
+  and rules, and `--json` gives a report. It offers a rule for Codex and adds it only after your yes.
 - House rules that agents are told and the board enforces, with ready-made sets.
 - Slack and Discord channels mirrored both ways.
 - A web UI with live updates.

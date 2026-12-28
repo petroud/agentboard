@@ -100,22 +100,20 @@ approval is missing. An update of Agent Board normally needs no new approval.
 By default, Codex lets commands write only to your project. So `agentboard claim` cannot open the board, and
 it cannot reach a hub. The agent then asks you if it can run the command outside the sandbox.
 
-To allow this always, tell Codex not to ask again. Or put this in `~/.codex/rules/agentboard.rules`, with
-your own path:
+Setup offers to add a rule that allows this always. It asks you first. To add the rule later, or in a script, run
+this in a terminal:
 
-```python
-prefix_rule(
-    pattern = [
-        ["agentboard", "/home/you/.agentboard/bin/agentboard"],
-        ["status", "check", "claim", "progress", "done", "release", "review",
-         "send", "ask", "inbox", "show", "log", "people"],
-    ],
-    decision = "allow",
-    justification = "The shared work board",
-)
+```sh
+npx @petroud/agentboard setup codex --codex-rule
 ```
 
-Setup does not do this for you, because it changes what Codex may do without a question.
+The rule goes in `~/.codex/rules/agentboard.rules`. It covers the commands that an agent needs for its own work:
+`status`, `check`, `claim`, `progress`, `done`, `release`, `review`, `send`, `ask`, `inbox`, `show`, `log` and
+`people`. For commands that decide something for you, such as `approve` and `rule`, Codex still asks.
+
+Only a person can add the rule. If an agent runs setup with this option, setup refuses, because an agent must not
+give itself more rights. `setup codex --undo` removes the rule. If you wrote a file with that name yourself, setup
+leaves it alone.
 
 **Good to know**
 

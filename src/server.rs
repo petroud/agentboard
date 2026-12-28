@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -26,6 +27,7 @@ use tokio_stream::StreamExt;
 
 use crate::config;
 use crate::core::{Actor, Board, Kind, OpError, OpResult, now, random_token, sha256};
+use crate::http;
 use crate::mcp;
 
 include!(concat!(env!("OUT_DIR"), "/ui.rs")); // build.rs makes this: pub static UI: &[(&str, &[u8])]
@@ -36,6 +38,7 @@ const COOKIE_DAYS: i64 = 30;
 const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
                    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+#[derive(Clone)]
 pub struct Options {
     /// The IP address to listen on.
     pub host: String,
@@ -43,6 +46,13 @@ pub struct Options {
     /// The address that people use. If it is set, the board is a hub.
     pub url: Option<String>,
     pub name: Option<String>,
+}
+
+impl Options {
+    /// Is this board for more people than the one at this machine?
+    pub fn hub(&self) -> bool {
+        self.url.is_some() || !self.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 /// The state that every request can use.
@@ -81,10 +91,9 @@ fn pulse(key: &str, nonce: &str) -> String {
 /// The content of run/server.json, if a server runs for this board and answers. Otherwise `None`.
 pub fn info() -> Option<Value> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(run_file()).ok()?).ok()?;
-    let http: ureq::Agent =
-        ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(800))).build().into();
-    let nonce = random_token(12);
-    let mut r = http.get(format!("{}/healthz?n={nonce}", v["local"].as_str()?)).call().ok()?;
+    let (nonce, at) = (random_token(12), v["local"].as_str()?);
+    let http = http::client(at, Duration::from_millis(800), None);
+    let mut r = http.get(format!("{at}/healthz?n={nonce}")).call().ok()?;
     (r.body_mut().read_to_string().ok()?.trim() == pulse(v["key"].as_str()?, &nonce)).then_some(v)
 }
 pub fn running() -> bool {
@@ -94,24 +103,28 @@ pub fn running() -> bool {
 /// Stop the running server. Returns `false` if there was none.
 pub fn shut_down() -> Result<bool> {
     let Some(v) = info() else { return Ok(false) };
-    let http: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
-    http.post(format!("{}/api/stop", v["local"].as_str().unwrap_or("")))
+    let at = v["local"].as_str().unwrap_or("");
+    let r = http::client(at, Duration::from_secs(5), None)
+        .post(format!("{at}/api/stop"))
         .header("X-Agentboard-Stop", v["key"].as_str().unwrap_or(""))
         .send_empty()?;
-    Ok(true)
+    Ok(r.status() == 200)
 }
 
 /// Start `agentboard up` as a separate process that continues after this one ends. Its output goes to
 /// `agentboard.log`.
-pub fn start_in_background(port: Option<u16>) -> Result<()> {
+pub fn start_in_background(o: Option<&Options>) -> Result<()> {
     let home = config::home();
     std::fs::create_dir_all(&home)?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(home.join("agentboard.log"))?;
     crate::core::restrict(&home.join("agentboard.log"), 0o600);
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("up").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    if let Some(p) = port {
-        cmd.arg("--port").arg(p.to_string());
+    if let Some(o) = o {
+        cmd.args(["--host", &o.host, "--port", &o.port.to_string()]);
+        for (flag, value) in [("--url", &o.url), ("--name", &o.name)] {
+            cmd.args(value.iter().flat_map(|v| [flag, v.as_str()]));
+        }
     }
     for v in ["AGENTBOARD_SESSION", "AGENTBOARD_AGENT"] {
         cmd.env_remove(v);
@@ -140,9 +153,19 @@ pub fn serve(board: Arc<Board>, o: Options) -> Result<()> {
     r
 }
 
+/// What to tell the person who started a hub that has no people yet. Each call makes a new link, and the one
+/// before it stops working.
+pub fn owner_wanted(board: &Board, url: &str) -> Result<Option<String>> {
+    Ok(board.first_invite()?.map(|code| {
+        format!(
+            "\nThis board has no owner yet. Open this link to become the first one (works once, for 7 days):\n  {url}/join#{code}\n"
+        )
+    }))
+}
+
 async fn run(board: Arc<Board>, o: Options) -> Result<()> {
     let ip: std::net::IpAddr = o.host.parse().with_context(|| format!("'{}' is not an IP address", o.host))?;
-    let hub = o.url.is_some() || !ip.is_loopback();
+    let hub = o.hub();
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, o.port)).await.map_err(|e| {
         let hint = if e.kind() == std::io::ErrorKind::AddrInUse {
             "; is agentboard already up? (agentboard open, or --port)"
@@ -235,10 +258,8 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
     };
 
     eprintln!("agentboard is up at {url}");
-    if hub && let Some(code) = board.first_invite()? {
-        eprintln!(
-            "\nThis board has no owner yet. Open this link to become the first one (works once, for 7 days):\n  {url}/join#{code}\n"
-        );
+    if hub && let Some(text) = owner_wanted(&board, &url)? {
+        eprintln!("{text}");
     }
 
     let (done, closing) = (app.clone(), Arc::new(tokio::sync::Notify::new()));
@@ -397,6 +418,20 @@ fn refuse(e: OpError) -> Response {
     };
     (status, Json(json!({"ok": false, "error": e.to_json()}))).into_response()
 }
+/// The JSON in a request. If it is not JSON, the answer has the same form as every other error.
+struct Sent(Value);
+impl axum::extract::FromRequest<App> for Sent {
+    type Rejection = Response;
+    async fn from_request(req: Request, app: &App) -> Result<Sent, Response> {
+        let read: Result<Json<Value>, JsonRejection> = Json::from_request(req, app).await;
+        read.map(|Json(v)| Sent(v)).map_err(|e| {
+            let mut r = refuse(OpError::new("invalid", format!("send JSON: {}", e.body_text())));
+            *r.status_mut() = e.status();
+            r
+        })
+    }
+}
+
 fn reply(r: OpResult) -> Response {
     match r {
         Ok(data) => Json(json!({"ok": true, "data": data})).into_response(),
@@ -451,7 +486,7 @@ fn who(app: &Server, h: &HeaderMap, stream_page: Option<&str>) -> OpResult<Actor
     let denied = || OpError::new("unauthorized", "sign in, or send a valid key");
     if let Some(t) = bearer(h) {
         let mut a = app.board.authenticate(t).ok_or_else(denied)?;
-        a.via = if text_header(h, "x-agentboard-via").as_deref() == Some("cli") { "cli" } else { "api" }.into();
+        a.via = text_header(h, "x-agentboard-via").filter(|v| v == "cli" || v == "mcp").unwrap_or("api".into());
         if a.kind == Kind::Agent {
             a.session = text_header(h, "x-agentboard-session").filter(|s| !s.contains(' '));
             a.agent = text_header(h, "x-agentboard-agent");
@@ -520,8 +555,15 @@ async fn healthz(State(app): State<App>, Query(q): Query<HashMap<String, String>
 }
 
 /// Sign in with a person's key.
-async fn login(State(app): State<App>, Json(b): Json<Value>) -> Response {
+async fn login(State(app): State<App>, Sent(b): Sent) -> Response {
     let r = blocking(move || {
+        if let Some(code) = b["code"].as_str() {
+            let person = app.board.use_login_code(code);
+            return sign_in(
+                &app,
+                &person.ok_or_else(|| OpError::new("unauthorized", "this link was used or is too old"))?,
+            );
+        }
         let a = app.board.authenticate(b["token"].as_str().unwrap_or("").trim());
         match a {
             Some(a) if a.kind == Kind::Human => sign_in(&app, &a.person),
@@ -566,7 +608,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
 }
 
 /// Show what an invite is for. The code comes in the body, because servers write addresses to their logs.
-async fn invite(State(app): State<App>, Json(b): Json<Value>) -> Response {
+async fn invite(State(app): State<App>, Sent(b): Sent) -> Response {
     match blocking(move || app.board.invite_info(b["code"].as_str().unwrap_or(""))).await {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => refuse(OpError::new("not_found", "this invite is not valid any more: ask for a new one")),
@@ -574,18 +616,23 @@ async fn invite(State(app): State<App>, Json(b): Json<Value>) -> Response {
     }
 }
 
-async fn join(State(app): State<App>, Json(b): Json<Value>) -> Response {
+async fn join(State(app): State<App>, headers: HeaderMap, Sent(b): Sent) -> Response {
+    // Browsers name the page that asks. A terminal does not, and has no use for a cookie.
+    let browser = headers.contains_key(header::ORIGIN);
     let r = blocking(move || {
         let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
         let j = app.board.join(&s("code"), &s("handle"), &s("name"))?;
+        let mut v = json!({"person": j.person, "human_token": j.human_token, "agent_token": j.agent_token});
+        if !browser {
+            return Ok((None, v));
+        }
         let (cookie, page) = sign_in(&app, j.person["id"].as_str().unwrap_or(""))?;
-        Ok::<_, OpError>((
-            cookie,
-            json!({"person": j.person, "human_token": j.human_token, "agent_token": j.agent_token, "page": page}),
-        ))
+        v["page"] = json!(page);
+        Ok::<_, OpError>((Some(cookie), v))
     });
     match r.await {
-        Ok(Ok((c, v))) => ([(header::SET_COOKIE, c)], reply(Ok(v))).into_response(),
+        Ok(Ok((Some(c), v))) => ([(header::SET_COOKIE, c)], reply(Ok(v))).into_response(),
+        Ok(Ok((None, v))) => reply(Ok(v)),
         Ok(Err(e)) => refuse(e),
         Err(r) => r,
     }
@@ -618,12 +665,7 @@ async fn me(State(app): State<App>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn op(
-    State(app): State<App>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Json(params): Json<Value>,
-) -> Response {
+async fn op(State(app): State<App>, Path(name): Path<String>, headers: HeaderMap, Sent(params): Sent) -> Response {
     let r = blocking(move || {
         let a = who(&app, &headers, None)?;
         app.board.call(&a, &name, params)
@@ -695,6 +737,9 @@ impl mcp::Host for Remote {
     }
     fn person(&self) -> String {
         self.actor.person.clone()
+    }
+    fn session(&self) -> Option<String> {
+        self.actor.session.clone()
     }
     fn begin(&mut self, client: &str) {
         self.actor.agent = Some(client.to_string());
@@ -773,7 +818,7 @@ impl Drop for Place {
 
 /// Handle one message from an MCP client. `initialize` starts a session. After that, the client sends the id
 /// of the session with each message.
-async fn mcp_post(State(app): State<App>, headers: HeaderMap, Json(mut msg): Json<Value>) -> Response {
+async fn mcp_post(State(app): State<App>, headers: HeaderMap, Sent(mut msg): Sent) -> Response {
     if let Some(time) = mcp::waits(&msg) {
         if let Err(r) = mcp_wait(&app, &headers, time).await {
             return r;

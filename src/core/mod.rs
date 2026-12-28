@@ -19,6 +19,7 @@ mod setup;
 pub mod text;
 mod view;
 
+pub use rules::presets;
 pub use setup::web_url;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -146,17 +147,54 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// `n` random bytes as URL-safe base64.
+/// `n` random bytes as URL-safe base64. It never starts with `-`, because an invite's code can be an argument
+/// of a command, and there it would look like an option.
 pub fn random_token(n: usize) -> String {
     use base64::Engine;
     let mut buf = vec![0u8; n];
-    getrandom::fill(&mut buf).expect("the system has no randomness");
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    loop {
+        getrandom::fill(&mut buf).expect("the system has no randomness");
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf);
+        if !token.starts_with('-') {
+            return token;
+        }
+    }
 }
 
 pub fn sha256(s: &str) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How long to wait for another process that uses the board.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// Set up a connection, and create the tables if the board is new.
+fn prepare(conn: &Connection) -> anyhow::Result<()> {
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK")?; // from a try that failed half-way
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        anyhow::bail!("this board was made by a newer agentboard (schema {version}); update agentboard");
+    }
+    if version < SCHEMA_VERSION {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        // Another process can create the tables while we wait for the lock.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        conn.execute_batch("COMMIT")?;
+    }
+    Ok(())
 }
 
 /// An open board. It has one connection behind a lock, so the calls in this process run one after the other.
@@ -194,22 +232,17 @@ impl Board {
     }
 
     fn from_conn(conn: Connection) -> anyhow::Result<Board> {
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > SCHEMA_VERSION {
-            anyhow::bail!("this board was made by a newer agentboard (schema {version}); update agentboard");
-        }
-        if version < SCHEMA_VERSION {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            // Another process can create the tables while we wait for the lock.
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version == 0 {
-                conn.execute_batch(SCHEMA)?;
-                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        conn.busy_timeout(BUSY)?;
+        // Many processes can be the first on a new board. While one of them turns on WAL, SQLite can tell the
+        // others "busy" at once, without the timeout.
+        let until = std::time::Instant::now() + BUSY;
+        loop {
+            match prepare(&conn) {
+                Err(e) if busy(&e) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                done => break done?,
             }
-            conn.execute_batch("COMMIT")?;
         }
         Ok(Board { conn: Mutex::new(conn), url: Mutex::new(None) })
     }

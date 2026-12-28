@@ -38,6 +38,7 @@ pub const HUMAN: &[&str] = &[
     "channel.remove",
     "channel.test",
     "link.code",
+    "login.code",
     "link.remove",
 ];
 /// Only a person who is an owner may use these.
@@ -87,9 +88,6 @@ impl Board {
             return Err(forbidden("only the board's owner can do this"));
         }
         let p = if p.is_null() { json!({}) } else { p };
-        if !p.is_object() {
-            return Err(invalid("parameters must be a JSON object"));
-        }
         // These talk to Slack or Discord, so they run outside a transaction.
         match op {
             "connector.save" => return setup::connector_save(self, a, &p),
@@ -149,7 +147,7 @@ impl Board {
                 "activity" => Ok(view::activity(c, project, p["before"].as_i64(), limit(&p, 100))?.into()),
                 "invites" => auth::invites(c),
                 "invite.create" => auth::invite_create(c, a, &role, &p, url.as_deref()),
-                "invite.revoke" => auth::invite_revoke(c, a, need_id(&p)?),
+                "invite.revoke" => auth::invite_revoke(c, a, &role, need_id(&p)?),
                 "credentials" => auth::credentials(c, a, &role),
                 "credential.issue" => auth::credential_issue(c, a, &p),
                 "credential.revoke" => auth::credential_revoke(c, a, &role, need_id(&p)?),
@@ -158,6 +156,7 @@ impl Board {
                 "connector.remove" => setup::connector_remove(c, a, need(&p, "kind")?),
                 "channel.remove" => setup::channel_remove(c, a, need_id(&p)?),
                 "link.code" => setup::link_code(c, a),
+                "login.code" => auth::login_code(c, a),
                 "link.remove" => setup::link_remove(c, a, &role, &p),
                 "session.start" => session_start(c, a, &p),
                 "session.beat" => session_beat(c, a, p["active"].as_bool().unwrap_or(false)),

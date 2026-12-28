@@ -227,10 +227,21 @@ async function whoAmI() {
   }
 }
 
+// For a board on a hub, that link ends in #/open/<code> instead. We use the code only if nobody is signed in here,
+// so that somebody else's link can't change who you are.
+let code = location.hash.match(/^#\/open\/([\w.-]+)$/)?.[1];
+if (code) history.replaceState(null, '', '/');
+async function openWithCode() {
+  const mine = code;
+  code = null;
+  page.set((await request('/api/login', { code: mine }, { quiet401: true })).page);
+  return whoAmI();
+}
+
 /** Finds out who is signed in, then shows the board or the sign-in screen. */
 async function start() {
   try {
-    app.me = await whoAmI();
+    app.me = await whoAmI().catch(e => { if (e.status === 401 && code) return openWithCode(); throw e; });
   } catch (e) {
     if (e.status === 401) return signedOut();
     $('#app').replaceChildren(h('div.gate', h('div.empty', h('h3', 'The board did not answer'), h('p', e.message), h('button.btn', { type: 'button', onclick: start }, 'Try again'))));

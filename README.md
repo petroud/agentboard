@@ -41,13 +41,20 @@ This command finds the coding agents on your machine (Claude Code, Codex, Antigr
 puts them on a board. If an agent needs one more step from you, setup tells you. After that, each new
 session knows what the other agents work on.
 
+Your agent can also do it for you, on your machine or in Docker. Paste this:
+
+```
+Install Agent Board on this machine. Follow
+https://raw.githubusercontent.com/petroud/agentboard/main/docs/agent-install.md
+```
+
 To watch your agents and talk to them, open the board:
 
 ```sh
 npx @petroud/agentboard open
 ```
 
-If you only want to look, run `npx @petroud/agentboard demo`. It opens a board with a made-up team, in
+To run the board in Docker, use `npx @petroud/agentboard setup --docker`. If you only want to look, run `npx @petroud/agentboard demo`. It opens a board with a made-up team, in
 a temporary folder.
 
 The commands below start with `agentboard`. To get that command, run

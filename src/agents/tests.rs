@@ -734,27 +734,41 @@ fn finds_agents() {
     assert_eq!(found(&bin), ["claude", "codex", "antigravity"]);
 }
 
-// --- Texts ------------------------------------------------------------------------------
-
 #[test]
-fn cloud_snippets() {
-    for id in ["claude", "codex", "antigravity", "opencode", "other"] {
-        for url in
-            ["https://agentboard.example.com", "https://agentboard.example.com/", "https://agentboard.example.com/mcp"]
-        {
-            let s = cloud_snippet(id, url);
-            assert!(
-                s.contains("https://agentboard.example.com/mcp")
-                    && !s.contains("/mcp/mcp")
-                    && s.contains("AGENTBOARD_KEY"),
-                "{s}"
-            );
-            if s.starts_with('{') {
-                serde_json::from_str::<Value>(&s).unwrap();
-            }
-        }
+fn codex_gets_its_rule_only_after_a_yes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut o = options(home.path());
+    let rule = home.path().join(".codex/rules/agentboard.rules");
+    install("codex", &o).unwrap();
+    assert!(!rule.exists());
+    assert_eq!(missing_codex_rule(&o), Some(rule.clone()));
+
+    o.codex_rule = true;
+    install("codex", &o).unwrap();
+    let text = fs::read_to_string(&rule).unwrap();
+    assert!(text.contains(r#""claim""#) && text.contains(&json!(o.binary).to_string()), "{text}");
+    for decides in ["approve", "rule", "setup", "key", "invite", "connect", "open"] {
+        assert!(!text.contains(&format!("\"{decides}\"")), "{decides} is for people");
     }
+    assert_eq!(missing_codex_rule(&o), None);
+
+    // After that, setup keeps it in step without the flag.
+    let mut later = options(home.path());
+    later.binary = home.path().join("elsewhere/agentboard");
+    assert!(status("codex", &later).outdated);
+    install("codex", &later).unwrap();
+    assert!(fs::read_to_string(&rule).unwrap().contains("elsewhere/agentboard"));
+    uninstall("codex", &later).unwrap();
+    assert!(!rule.exists());
+
+    // A rule that somebody wrote by hand is theirs.
+    put(home.path(), ".codex/rules/agentboard.rules", "# mine\n");
+    install("codex", &o).unwrap();
+    uninstall("codex", &o).unwrap();
+    assert_eq!(fs::read_to_string(&rule).unwrap(), "# mine\n");
 }
+
+// --- Texts ------------------------------------------------------------------------------
 
 #[test]
 fn texts_are_in_step() {
