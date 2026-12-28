@@ -545,6 +545,7 @@ fn knows_its_own_hooks_from_others() {
         json!({"command": "/h/.agentboard/bin/agentboard", "args": ["hook", "codex"]}),
         json!({"command": "/h/.agentboard/bin/agentboard hook codex"}),
         json!({"command": "'/h/it'\\''s here/agentboard' hook codex"}),
+        json!({"command": "'/h/it'\\'' s '\\'''\\'' here/agentboard' hook codex"}),
         json!({"command": "\"C:\\Users\\Jo Doe\\.agentboard\\bin\\agentboard.exe\" hook codex"}),
         json!({"command": "C:\\agentboard\\agentboard.exe hook codex wait"}),
         json!({"command": "agentboard hook codex"}),

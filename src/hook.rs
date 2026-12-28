@@ -116,7 +116,7 @@ fn briefing(c: &Client, call: &Call) -> Option<String> {
         repo.as_deref().unwrap_or("none here"),
         project.as_deref().unwrap_or("none, so you see every project")
     );
-    out += &render::claims_for_agent(&status["claims"], &c.actor);
+    out += &render::claims_for_agent(&status["claims"], &c.actor, false);
     if let Some(n) = news(c) {
         out += "\n";
         out += &n;

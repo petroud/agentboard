@@ -189,9 +189,9 @@ fn agent_name(client: &str) -> String {
 fn explain(e: &OpError) -> String {
     match (e.code, &e.data) {
         ("taken", Some(c)) => format!(
-            "TAKEN: {}. They are doing: {}. Don't start it; tell your user.",
+            "TAKEN: {}. Don't start it; tell your user. What they wrote about it: {}",
             e.message,
-            c["what"].as_str().unwrap_or("?")
+            text::line(c["what"].as_str().unwrap_or("?"), 500)
         ),
         _ => e.message.clone(),
     }
@@ -200,11 +200,12 @@ fn explain(e: &OpError) -> String {
 fn inbox(host: &dyn Host, idle: bool) -> Option<String> {
     let list = host.call("inbox", json!({"idle": idle})).ok()?;
     let list = list.as_array().filter(|l| !l.is_empty())?;
-    Some(
-        render::for_agent(list, &host.person())
-            .replace("agentboard send --re ", "send with re=")
-            .replace("agentboard show ", "show "),
-    )
+    Some(as_tools(&render::for_agent(list, &host.person())))
+}
+
+/// The hints name our tools instead of commands.
+fn as_tools(text: &str) -> String {
+    text.replace("agentboard send --re ", "send with re=").replace("agentboard show ", "show ")
 }
 
 fn task(host: &dyn Host, args: &Value) -> OpResult {
@@ -230,7 +231,7 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
             let v = host.call("status", json!({"project": args["project"]}))?;
             let mut me = crate::core::Actor::new(&host.person(), crate::core::Kind::Agent, "mcp");
             me.session = None;
-            let mut out = render::claims_for_agent(&v["claims"], &me);
+            let mut out = render::claims_for_agent(&v["claims"], &me, true);
             let people: Vec<String> = v["people"]
                 .as_array()
                 .into_iter()
@@ -244,8 +245,8 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
                 })
                 .collect();
             out += &format!("People: {}\n", people.join(", "));
-            for m in v["waiting"].as_array().into_iter().flatten() {
-                out += &format!("Waiting for an answer: #{} {}\n", m["id"], m["subject"].as_str().unwrap_or(""));
+            if let Some(list) = v["waiting"].as_array().filter(|l| !l.is_empty()) {
+                out += &format!("Waiting for an answer:\n{}", as_tools(&render::fenced(list, &me.person, false)));
             }
             out
         }

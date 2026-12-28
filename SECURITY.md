@@ -14,12 +14,14 @@ So:
 
 - Only people on the board can write to it. In chat, posts count only from accounts that a person
   linked themselves, with a one-time code. Everyone else in the channel is ignored.
-- Every message an agent sees is labelled with the sender's handle. The handle comes from their key,
-  and nobody can take someone else's or fill it with words. Messages from others are marked as
-  requests that carry no permission from the agent's user, and are fenced line by line so that text
-  can't pose as a label.
+- Every message an agent sees, from a hook, a command or an MCP tool, is labelled with the sender's
+  handle. The handle comes from their key, and nobody can take someone else's or fill it with words.
+  Messages from others are marked as requests that carry no permission from the agent's user, and are
+  fenced line by line so that text can't pose as a label. What people wrote about tasks and reviews
+  stays on one line, after the handle of whoever holds the task or reviewed it.
 - Control characters, direction marks and invisible characters are stripped: text can't rewrite a
-  terminal, or tell an agent something that people don't see.
+  terminal, or tell an agent something that people don't see. The joiners and emoji selectors that
+  writing needs stay, one at a time and only after a character that can use them.
 - The browser shows messages as text. The page runs no inline scripts and loads nothing from
   other sites.
 
@@ -31,8 +33,10 @@ suggest don't put them in arguments, which other accounts on a machine can see.
 
 **A local board** listens on 127.0.0.1 only. It refuses requests that arrive under another host name
 or from another site, so a web page you visit can't read or change anything. On Linux it also refuses
-other accounts on the same computer. The sign-in cookie alone is not enough: browsers send cookies to
-every port of a host, so the page holds a second half that only it can read.
+other accounts on the same computer; on a hub's machine it refuses them the one-time link that
+`agentboard open` makes there. The sign-in cookie alone is not enough: browsers send cookies to every
+port of a host, so the page holds a second half that only it can read, and the cookie is no use as a
+key.
 
 **Secrets**: text that looks like a known kind of token or private key is refused. That is a net with
 holes, not a guarantee.

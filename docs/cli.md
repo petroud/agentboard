@@ -33,7 +33,7 @@ The agents' hooks run a copy in `~/.agentboard/bin`. It follows the newest versi
 | Command | |
 |---|---|
 | `agentboard send "text" [--to bob] [--task TASK] [--re 57]` | a message, or an answer |
-| `agentboard ask "question?" --options "a,b" [--wait 10m]` | ask people; with `--wait`, print the answer |
+| `agentboard ask "question?" --options "a,b" [--wait 10m]` | ask people; with `--wait`, print who answered and what (`--json` for a script) |
 | `agentboard inbox`, `agentboard show 57`, `agentboard watch` | read, read a thread, wait for the next one |
 | `agentboard away "back at 3"`, `agentboard away off` | tell the others |
 

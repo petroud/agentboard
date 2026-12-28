@@ -189,32 +189,54 @@ fn session_start(c: &Connection, a: &Actor, p: &Value) -> OpResult {
         None => None,
     };
     let agent = text::line(a.agent.as_deref().unwrap_or("agent"), 40);
-    let known: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)", [id], |r| r.get(0))?;
+    let live = is_live(c, id)?;
     c.execute(
         "INSERT INTO sessions (id, person, agent, repo, project, started, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
          ON CONFLICT (id) DO UPDATE SET agent = ?3, repo = coalesce(?4, repo), project = coalesce(?5, project),
            seen = ?6, ended = NULL",
         params![id, a.person, agent, repo, project, now()],
     )?;
-    if !known {
-        // Nobody runs this many: the oldest are forgotten ones.
-        c.execute(
-            "UPDATE sessions SET ended = ?1 WHERE person = ?2 AND ended IS NULL AND id NOT IN
-               (SELECT id FROM sessions WHERE person = ?2 AND ended IS NULL ORDER BY seen DESC, started DESC, rowid DESC LIMIT ?3)",
-            params![now(), a.person, MAX_SESSIONS],
-        )?;
+    if live != Some(true) {
+        end_forgotten(c, a)?;
+    }
+    if live.is_none() {
         changed(c, a, "session.started", project.as_deref(), repo.as_deref().unwrap_or(""))?;
     }
     Ok(json!({"id": id, "project": project, "repo": repo}))
 }
 
+/// `None` for a session the board has never seen.
+fn is_live(c: &Connection, id: &str) -> OpResult<Option<bool>> {
+    Ok(c.prepare_cached("SELECT ended IS NULL FROM sessions WHERE id = ?1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?)
+}
+
+/// After a session starts or comes back. Nobody runs this many: the oldest are forgotten ones.
+fn end_forgotten(c: &Connection, a: &Actor) -> OpResult<()> {
+    c.execute(
+        "UPDATE sessions SET ended = ?1 WHERE person = ?2 AND ended IS NULL AND id NOT IN
+           (SELECT id FROM sessions WHERE person = ?2 AND ended IS NULL
+            ORDER BY id = ?4 DESC, seen DESC, started DESC, rowid DESC LIMIT ?3)",
+        params![now(), a.person, MAX_SESSIONS, a.session],
+    )?;
+    Ok(())
+}
+
 fn session_beat(c: &Connection, a: &Actor, active: bool) -> OpResult {
+    let live = is_live(c, a.session.as_deref().unwrap_or(""))?;
     // Back at work: whoever was waiting on behalf of the idle session can stop.
     let n = c.execute(
         "UPDATE sessions SET seen = ?1, ended = NULL, waiter = waiter + ?2 WHERE id = ?3 AND person = ?4",
         params![now(), active, a.session, a.person],
     )?;
-    if n == 0 { Err(not_found("no such session")) } else { Ok(json!({})) }
+    if n == 0 {
+        return Err(not_found("no such session"));
+    }
+    if live == Some(false) {
+        end_forgotten(c, a)?;
+    }
+    Ok(json!({}))
 }
 
 /// One waiter per idle session: the newest takes over from any older one.

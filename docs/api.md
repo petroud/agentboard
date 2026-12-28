@@ -21,7 +21,8 @@ over HTTP when it has joined a hub. This page is the contract between the parts.
 
 Auth is `Authorization: Bearer agentboard_…` or the login cookie. Requests that use the cookie must also
 send the `page` value from signing in, as the header `X-Agentboard` (the event stream sends it in the
-address). Browsers show a cookie to every port of a host; only our own page has the other half.
+address). Browsers show a cookie to every port of a host; only our own page has the other half. The
+cookie is not a key: it is refused as a bearer token and in `/api/login`.
 
 Success: `200 {"ok":true,"data":…}`, except that `/api/me` and `/api/invite` answer with the
 object itself. Failure: `4xx {"ok":false,"error":{"code","message","data"?}}`.

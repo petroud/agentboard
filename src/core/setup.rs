@@ -24,7 +24,9 @@ pub fn project_save(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     };
     let name = p["name"].as_str().map(|n| text::line(n, 60)).filter(|n| !n.is_empty());
     let about = p["about"].as_str().map(|n| text::line(n, 300));
-    text::no_secrets(about.as_deref().unwrap_or(""))?;
+    for t in [&name, &about].into_iter().flatten() {
+        text::no_secrets(t)?;
+    }
     c.execute(
         "INSERT INTO projects (id, name, about, github, created) VALUES (?1, coalesce(?2, ?1), coalesce(?3, ''), ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET name = coalesce(?2, name), about = coalesce(?3, about),

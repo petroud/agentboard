@@ -7,7 +7,7 @@ import * as rules from './rules.js';
 import * as setup from './setup.js';
 import { loginScreen, joinScreen } from './auth.js';
 
-const VIEWS = { board, talk, activity, rules, setup };
+const VIEWS = { __proto__: null, board, talk, activity, rules, setup };
 const NAV = [['board', 'Board', '#/', 'b'], ['talk', 'Talk', '#/talk', 't'], ['activity', 'Activity', '#/activity', 'a'], ['rules', 'Rules', '#/rules', 'r'], ['setup', 'Setup', '#/setup/projects', 's']];
 const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
 
@@ -195,9 +195,26 @@ function signedOut() {
 }
 onUnauthorized(() => { if (app.me) signedOut(); });
 
+// `agentboard open` signs in through a link that ends in #/in/<proof>. Any site can send the browser
+// to such an address, so a proof the board doesn't accept must not replace one that works.
+let offered = location.hash.match(/^#\/in\/(\w+)$/)?.[1];
+if (offered) history.replaceState(null, '', '/');
+async function whoAmI() {
+  const me = () => request('/api/me', undefined, { quiet401: true });
+  if (!offered) return me();
+  const kept = page.get();
+  page.set(offered);
+  offered = null;
+  try { return await me(); } catch (e) {
+    page.set(kept);
+    if (e.status === 401 && kept) return me();
+    throw e;
+  }
+}
+
 async function start() {
   try {
-    app.me = await request('/api/me', undefined, { quiet401: true });
+    app.me = await whoAmI();
   } catch (e) {
     if (e.status === 401) return signedOut();
     $('#app').replaceChildren(h('div.gate', h('div.empty', h('h3', 'The board did not answer'), h('p', e.message), h('button.btn', { type: 'button', onclick: start }, 'Try again'))));
@@ -260,9 +277,6 @@ setInterval(() => { if (app.me && !document.hidden && app.data) render(); }, 300
 $('.skip').addEventListener('click', e => { e.preventDefault(); $('#main')?.focus(); });
 
 applyTheme();
-// `agentboard open` signs in through a link that ends here.
-const signedIn = location.hash.match(/^#\/in\/(\w+)$/);
-if (signedIn) { page.set(signedIn[1]); history.replaceState(null, '', '/'); }
 if (location.pathname === '/join') {
   document.title = 'Join · Agent Board';
   joinScreen(location.hash.slice(1)).then(el => $('#app').replaceChildren(el));

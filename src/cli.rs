@@ -417,7 +417,10 @@ pub fn main() -> i32 {
             } else {
                 eprintln!("agentboard: {e:#}");
                 if let Some(OpError { code: "taken", data: Some(c), .. }) = op {
-                    eprint!("{}", render::claim(&Paint::new(), c));
+                    match Client::open() {
+                        Ok(me) => eprint!("{}", claims(&me, &Paint::new(), &json!([c]))),
+                        Err(_) => eprint!("{}", render::claim(&Paint::new(), c)),
+                    }
                     eprintln!("  Don't start it. Ask them (agentboard send --task …) or pick something else.");
                 }
             }
@@ -483,11 +486,12 @@ fn run(cli: &Cli) -> Result<i32> {
     match cmd {
         Cmd::Status { project, all } => return status(cli, &p, project.clone(), *all),
         Cmd::Check { task: t } => {
-            let v = Client::open()?.call("check", task(t)?)?;
+            let c = Client::open()?;
+            let v = c.call("check", task(t)?)?;
             let taken = !v["claim"].is_null();
             show(&v, &|v| {
                 let mut out = if taken {
-                    format!("{}\n{}", p.yellow("TAKEN"), render::claim(&p, &v["claim"]))
+                    format!("{}\n{}", p.yellow("TAKEN"), claims(&c, &p, &json!([v["claim"]])))
                 } else {
                     format!("{} nobody has it\n", p.green("FREE"))
                 };
@@ -578,7 +582,8 @@ fn run(cli: &Cli) -> Result<i32> {
                 let answer = &now["root"]["answer"];
                 if !answer.is_null() {
                     c.call("read", json!({"ids": [answer["message"]]})).ok();
-                    show(answer, &|a| format!("{}\n", a["text"].as_str().unwrap_or("")));
+                    let part = |k: &str| text::line(answer[k].as_str().unwrap_or(""), 500);
+                    show(answer, &|_| format!("@{}: {}\n", part("person"), part("text")));
                     return Ok(0);
                 }
             }
@@ -586,18 +591,20 @@ fn run(cli: &Cli) -> Result<i32> {
             return Ok(4);
         }
         Cmd::Inbox { peek } => {
-            let v = Client::open()?.call("inbox", json!({"peek": peek}))?;
-            show(&v, &|v| messages(&p, v, "Nothing new.\n"));
+            let c = Client::open()?;
+            let v = c.call("inbox", json!({"peek": peek}))?;
+            show(&v, &|v| messages(&c, &p, v, "Nothing new.\n"));
         }
         Cmd::Show { id } => {
-            let v = Client::open()?.call("thread", json!({"id": id}))?;
+            let c = Client::open()?;
+            let v = c.call("thread", json!({"id": id}))?;
             show(&v, &|v| {
-                let mut out = render::message(&p, &v["root"], true);
-                for m in v["replies"].as_array().into_iter().flatten() {
-                    out += "\n";
-                    out += &render::message(&p, m, true);
+                let replies = v["replies"].as_array().into_iter().flatten();
+                let all: Vec<Value> = std::iter::once(&v["root"]).chain(replies).cloned().collect();
+                match agent(&c) {
+                    Some(me) => render::fenced(&all, me, true).trim_start().to_string(),
+                    None => all.iter().map(|m| render::message(&p, m, true)).collect::<Vec<_>>().join("\n"),
                 }
-                out
             });
         }
         Cmd::Watch { max } => {
@@ -607,7 +614,7 @@ fn run(cli: &Cli) -> Result<i32> {
             loop {
                 let v = c.call("inbox", json!({}))?;
                 if v.as_array().is_some_and(|l| !l.is_empty()) {
-                    show(&v, &|v| messages(&p, v, ""));
+                    show(&v, &|v| messages(&c, &p, v, ""));
                     return Ok(0);
                 }
                 if max.is_some_and(|m| started.elapsed() >= m) {
@@ -782,9 +789,25 @@ fn stdin() -> Result<String> {
     Ok(s)
 }
 
-fn messages(p: &Paint, v: &Value, none: &str) -> String {
-    let list: Vec<String> = v.as_array().into_iter().flatten().map(|m| render::message(p, m, false)).collect();
-    if list.is_empty() { none.to_string() } else { list.join("\n") }
+/// The user of the agent that runs this command, if one does. An agent gets what others wrote
+/// fenced and labelled, the same as from its hooks; people get it laid out for reading.
+fn agent(c: &Client) -> Option<&str> {
+    (c.actor.kind == Kind::Agent).then_some(c.actor.person.as_str())
+}
+
+fn messages(c: &Client, p: &Paint, v: &Value, none: &str) -> String {
+    match (v.as_array().filter(|l| !l.is_empty()), agent(c)) {
+        (None, _) => none.to_string(),
+        (Some(list), Some(me)) => render::for_agent(list, me),
+        (Some(list), None) => list.iter().map(|m| render::message(p, m, false)).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+fn claims(c: &Client, p: &Paint, list: &Value) -> String {
+    match agent(c) {
+        Some(_) => render::claims_for_agent(list, &c.actor, true),
+        None => list.as_array().into_iter().flatten().map(|x| render::claim(p, x)).collect(),
+    }
 }
 
 fn event_line(p: &Paint, e: &Value) -> String {
@@ -795,7 +818,7 @@ fn event_line(p: &Paint, e: &Value) -> String {
         _ => String::new(),
     };
     let when = render::ago(e["ts"].as_i64().unwrap_or(0));
-    format!("  {:<11} {:<18} {who}  {}\n", p.dim(&when), kind, e["text"].as_str().unwrap_or(""))
+    format!("  {:<11} {:<18} {who}  {}\n", p.dim(&when), kind, text::line(e["text"].as_str().unwrap_or(""), 500))
 }
 
 fn person_line(p: &Paint, x: &Value) -> String {
@@ -840,18 +863,17 @@ fn status(cli: &Cli, p: &Paint, project: Option<String>, all: bool) -> Result<i3
         p.bold(&title),
         if project.is_some() { p.dim("   (agentboard status --all for everything)") } else { String::new() }
     );
-    let claims: Vec<&Value> = v["claims"].as_array().into_iter().flatten().collect();
-    if claims.is_empty() {
+    if v["claims"].as_array().is_none_or(|l| l.is_empty()) {
         println!("  Nobody has claimed anything. Take a task: agentboard claim \"#123\" \"what you will do\"");
-    }
-    for x in claims {
-        print!("{}", render::claim(p, x));
+    } else {
+        print!("{}", claims(&c, p, &v["claims"]));
     }
     let waiting = v["waiting"].as_array().filter(|w| !w.is_empty());
     if let Some(w) = waiting {
         println!("\n{}", p.bold("Waiting for your answer"));
-        for m in w {
-            print!("{}", render::message(p, m, false));
+        match agent(&c) {
+            Some(me) => print!("{}", render::fenced(w, me, false).trim_start()),
+            None => w.iter().for_each(|m| print!("{}", render::message(p, m, false))),
         }
     }
     println!("\n{}", p.bold("People"));
@@ -1203,12 +1225,22 @@ fn stable_binary(dry_run: bool) -> Result<PathBuf> {
     let dir = to.parent().context("no folder")?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".agentboard-{}", std::process::id()));
-    std::fs::copy(&me, &tmp)?;
-    if cfg!(windows) && to.exists() {
-        // Windows can't replace a running program, but it can move it aside.
-        std::fs::rename(&to, dir.join(format!("agentboard-old-{}.exe", crate::core::now()))).ok();
+    let aside = dir.join(format!("agentboard-old-{}.exe", crate::core::now()));
+    let put = || {
+        std::fs::copy(&me, &tmp)?;
+        if cfg!(windows) && to.exists() {
+            // Windows can't replace a running program, but it can move it aside.
+            std::fs::rename(&to, &aside).ok();
+        }
+        std::fs::rename(&tmp, &to)
+    };
+    if let Err(e) = put() {
+        std::fs::remove_file(&tmp).ok(); // a full disk must not fill up with half copies
+        if !to.exists() {
+            std::fs::rename(&aside, &to).ok();
+        }
+        return Err(e).context("could not copy this program");
     }
-    std::fs::rename(&tmp, &to)?;
     std::fs::write(dir.join("version"), env!("CARGO_PKG_VERSION"))?;
     Ok(to)
 }

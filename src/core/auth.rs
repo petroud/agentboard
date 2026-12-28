@@ -51,9 +51,19 @@ impl Board {
         })
     }
 
-    /// The person and kind a token stands for, or `None`.
-    pub fn authenticate(&self, token: &str) -> Option<Actor> {
-        if !token.starts_with("agentboard_") || token.len() > 100 {
+    /// The person and kind a key stands for, or `None`.
+    pub fn authenticate(&self, key: &str) -> Option<Actor> {
+        if key.starts_with(KEY) { self.token(key) } else { None }
+    }
+
+    /// The same for a browser's cookie, which is good for nothing else: other programs on the
+    /// computer can get to see it.
+    pub fn authenticate_browser(&self, cookie: &str) -> Option<Actor> {
+        if cookie.starts_with(BROWSER) { self.token(cookie) } else { None }
+    }
+
+    fn token(&self, token: &str) -> Option<Actor> {
+        if token.len() > 100 {
             return None;
         }
         let hash = sha256(token);
@@ -75,9 +85,9 @@ impl Board {
         .flatten()
     }
 
-    /// A key for a person, made on the machine that holds the board.
-    pub fn issue_token(&self, person: &str, kind: Kind, label: &str, days: i64) -> anyhow::Result<String> {
-        self.tx(|c| Ok(issue(c, person, kind, label, days)?.1))
+    /// What a browser keeps as its cookie.
+    pub fn issue_browser_token(&self, person: &str, days: i64) -> anyhow::Result<String> {
+        self.tx(|c| Ok(issue(c, BROWSER, person, Kind::Human, "browser", days)?.1))
     }
 
     pub fn revoke_token(&self, token: &str) {
@@ -116,8 +126,8 @@ impl Board {
                 "INSERT INTO people (id, name, role, joined) VALUES (?1, ?2, ?3, ?4)",
                 params![id, name, invite.role, now()],
             )?;
-            let human_token = issue(c, &id, Kind::Human, "first sign-in", 365)?.1;
-            let agent_token = issue(c, &id, Kind::Agent, "my agents", 365)?.1;
+            let human_token = issue(c, KEY, &id, Kind::Human, "first sign-in", 365)?.1;
+            let agent_token = issue(c, KEY, &id, Kind::Agent, "my agents", 365)?.1;
             let a = Actor::new(&id, Kind::Human, "ui");
             changed(c, &a, "person.joined", None, &format!("invited by {}", invite.created_by))?;
             Ok(Joined { person: view::person(c, &id)?.unwrap_or(Value::Null), human_token, agent_token })
@@ -128,11 +138,22 @@ impl Board {
 
 const RESERVED: &[&str] = &["agentboard", "system", "all", "everyone", "here", "channel", "agents", "people", "you"];
 
-/// Names are how people recognise each other in chat and in the web UI: no two alike.
+/// Names are how people recognise each other in chat and in the web UI: no two alike, and
+/// none like the board's own.
 fn own_name(c: &Connection, id: &str, name: &str) -> OpResult<()> {
+    text::no_secrets(name)?;
+    // "@Ada." reads like "Ada". A name without any letter is compared as it is.
+    let bare = |s: &str| {
+        let letters: String = s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        if letters.is_empty() { s.to_string() } else { letters }
+    };
+    let word = bare(name);
+    if RESERVED.contains(&word.as_str()) || word == "theboard" {
+        return Err(invalid(format!("'{name}' is not a name for a person; pick another one")));
+    }
     let mut q = c.prepare("SELECT id, name FROM people WHERE removed = 0 AND id != ?1")?;
     let others: Vec<(String, String)> = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-    let clash = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let clash = |a: &str, b: &str| bare(a) == bare(b);
     for (other, called) in &others {
         if clash(name, called) || clash(name, other) || clash(id, called) {
             return Err(invalid(format!("someone here is called '{called}' already: add an initial, say")));
@@ -147,8 +168,12 @@ pub fn meta(c: &Connection, key: &str) -> Option<String> {
 
 // --- Credentials ------------------------------------------------------------------------
 
-fn issue(c: &Connection, person: &str, kind: Kind, label: &str, days: i64) -> OpResult<(i64, String)> {
-    let token = format!("agentboard_{}", random_token(32));
+/// How keys start, and how what a browser gets starts.
+const KEY: &str = "agentboard_";
+const BROWSER: &str = "agentboard-web_";
+
+fn issue(c: &Connection, start: &str, person: &str, kind: Kind, label: &str, days: i64) -> OpResult<(i64, String)> {
+    let token = format!("{start}{}", random_token(32));
     c.execute(
         "INSERT INTO credentials (person, kind, label, hash, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![person, kind.as_str(), text::line(label, 60), sha256(&token), now(), now() + days.clamp(1, 3650) * DAY],
@@ -177,7 +202,9 @@ pub fn credential_issue(c: &Connection, a: &Actor, p: &Value) -> OpResult {
         "human" => Kind::Human,
         _ => return Err(invalid("a key is for an 'agent' or a 'human'")),
     };
-    let (id, token) = issue(c, &a.person, kind, str_of(p, "label"), p["days"].as_i64().unwrap_or(365))?;
+    let label = str_of(p, "label");
+    text::no_secrets(label)?;
+    let (id, token) = issue(c, KEY, &a.person, kind, label, p["days"].as_i64().unwrap_or(365))?;
     changed(c, a, "credential.changed", None, "issued a key")?;
     let credential = c.query_row("SELECT * FROM credentials WHERE id = ?1", [id], credential)?;
     Ok(json!({"credential": credential, "token": token}))
@@ -236,10 +263,12 @@ pub fn invite_create(c: &Connection, a: &Actor, role: &str, p: &Value, url: Opti
     };
     let days = p["days"].as_i64().unwrap_or(7).clamp(1, 90);
     let uses = p["max_uses"].as_i64().unwrap_or(1).clamp(1, 100);
+    let note = text::line(str_of(p, "note"), 120);
+    text::no_secrets(&note)?;
     let code = random_token(15);
     c.execute(
         "INSERT INTO invites (hash, role, note, created_by, created, expires, max_uses) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![sha256(&code), wanted, text::line(str_of(p, "note"), 120), a.person, now(), now() + days * DAY, uses],
+        params![sha256(&code), wanted, note, a.person, now(), now() + days * DAY, uses],
     )?;
     let id = c.last_insert_rowid();
     changed(c, a, "invite.changed", None, "made an invite")?;

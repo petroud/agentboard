@@ -118,7 +118,10 @@ pub fn login_link(board: &Board, person: &str, base: &str) -> Result<String> {
 }
 
 pub fn serve(board: Arc<Board>, o: Options) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(run(board, o))
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let r = runtime.block_on(run(board, o));
+    runtime.shutdown_background();
+    r
 }
 
 async fn run(board: Arc<Board>, o: Options) -> Result<()> {
@@ -221,20 +224,25 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
         );
     }
 
-    let done = app.clone();
-    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
+    let (done, closing) = (app.clone(), Arc::new(tokio::sync::Notify::new()));
+    let closes = closing.clone();
+    let serving = axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = done.stop.notified() => {}
                 _ = signalled() => {}
             }
-            // Event streams never end by themselves; don't wait for them.
-            tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                std::process::exit(0);
-            });
-        })
-        .await?;
+            closes.notify_one();
+        });
+    // Event streams never end by themselves: open pages get two seconds.
+    let late = async {
+        closing.notified().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::select! {
+        r = serving.into_future() => r?,
+        _ = late => {}
+    }
     stop.store(true, Ordering::Relaxed);
     std::fs::remove_file(run_file()).ok();
     drop(sync);
@@ -280,7 +288,8 @@ async fn guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if !app.hub && other_account(peer) {
+    // A hub is for everyone, but the link that `agentboard open` made on its machine is not.
+    if (!app.hub || req.uri().path() == "/login") && other_account(peer) {
         return (StatusCode::FORBIDDEN, "this board belongs to another account on this computer").into_response();
     }
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_lowercase();
@@ -425,7 +434,7 @@ fn who(app: &Server, h: &HeaderMap, stream_page: Option<&str>) -> OpResult<Actor
     if proof != Some(page(app, token).as_str()) {
         return Err(denied());
     }
-    let mut a = app.board.authenticate(token).filter(|a| a.kind == Kind::Human).ok_or_else(denied)?;
+    let mut a = app.board.authenticate_browser(token).filter(|a| a.kind == Kind::Human).ok_or_else(denied)?;
     a.via = "ui".into();
     Ok(a)
 }
@@ -468,7 +477,7 @@ async fn asset(Path(name): Path<String>) -> Response {
 /// The browser gets a key of its own, so signing out ends that one and nothing else. Returns
 /// the cookie and the page's proof.
 fn sign_in(app: &Server, person: &str) -> OpResult<(String, String)> {
-    let token = app.board.issue_token(person, Kind::Human, "browser", COOKIE_DAYS)?;
+    let token = app.board.issue_browser_token(person, COOKIE_DAYS)?;
     let secure = if app.board.public_url().is_some_and(|u| u.starts_with("https://")) { "; Secure" } else { "" };
     let cookie =
         format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", COOKIE_DAYS * 86400);

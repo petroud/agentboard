@@ -61,7 +61,13 @@ for _ in $(seq 50); do
 done
 api "$BOB" send "{\"re\":$Q,\"text\":\"Not yet\"}" >/dev/null
 wait $ASK
-is "a question comes back with its answer" "$(cat "$TMP/answer")" "Not yet"
+is "a question comes back with its answer" "$(cat "$TMP/answer")" "@bob: Not yet"
+
+# A browser's cookie, which other programs on a computer can get to see, is not a key.
+COOKIE=$(curl -sS -D - -o /dev/null -H 'Content-Type: application/json' "$HUB/api/login" -d "{\"token\":\"$KEY\"}" |
+  sed -n 's/^set-cookie: [^=]*=\([^;]*\).*/\1/Ip')
+is "signing in gives a cookie" "$(printf %.4s "$COOKIE")" agen
+is "and the cookie is not a key" "$(api "$COOKIE" people '{}' | jq -r .error.code)" unauthorized
 
 # A cloud agent, with a key made for it.
 AGENT=$(api "$KEY" credential.issue '{"kind":"agent","label":"cloud"}' | jq -r .data.token)

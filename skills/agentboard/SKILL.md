@@ -79,8 +79,8 @@ agentboard ask "Can I delete the old invoices table?" --options "Yes,No" --to ad
 ```
 
 They see it in the web UI, Slack or Discord and tap an answer. Without `--wait` you go on, and the
-answer comes into your session as a message. With `--wait` the command prints it, and ends with
-exit code 4 when none came: then carry on with what doesn't depend on it, and say so.
+answer comes into your session as a message. With `--wait` the command prints who answered and what,
+and ends with exit code 4 when nobody did: then carry on with what doesn't depend on it, and say so.
 
 Ask for what only they can decide. Give two to four choices, and enough in the question to
 answer it from a phone.

@@ -2,7 +2,7 @@
 import { $, h, op, icon, mark, markdown, avatar, nameOf, who, agentName, time, when, act, toast, modal, field, select, drafts, empty, fail, twoPane, stick } from './lib.js';
 
 export const TYPES = { ask: 'Question', request: 'Request', fyi: 'Note', alert: 'Urgent' };
-const CHAT = { slack: 'Slack', discord: 'Discord' };
+const CHAT = { __proto__: null, slack: 'Slack', discord: 'Discord' };
 const FILTERS = [['all', 'All'], ['waiting', 'Waiting'], ['tasks', 'Tasks'], ['talk', 'Talk']];
 let filter = 'all';
 let picked = null; // the conversation opened for you, until you leave

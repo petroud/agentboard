@@ -5,22 +5,34 @@ use super::{OpError, OpResult, invalid};
 /// Text that is safe to print in a terminal and to put in front of an agent: no control
 /// characters (escape sequences), and nothing that people can't see but an agent reads.
 pub fn clean(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .chars()
-        .map(|c| if matches!(c, '\u{2028}' | '\u{2029}') { '\n' } else { c })
-        .filter(|c| match c {
+    let s = s.replace("\r\n", "\n");
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = if matches!(c, '\u{2028}' | '\u{2029}') { '\n' } else { c };
+        let before = out.chars().next_back().unwrap_or(' ');
+        let keep = match c {
             '\n' | '\t' => true,
             c if c.is_control() => false,
-            // Direction marks, zero-width characters and fillers. The joiners U+200C and U+200D
-            // stay: scripts and emoji need them.
+            // Scripts and emoji need the joiners and two variation selectors, one at a time and
+            // after a character of their own. Anywhere else they can only hide something.
+            '\u{200C}' | '\u{200D}' => !before.is_ascii() && !matches!(before, '\u{200C}' | '\u{200D}'),
+            '\u{FE0E}' | '\u{FE0F}' => {
+                matches!(before, '0'..='9' | '#' | '*')
+                    || !before.is_ascii() && !matches!(before, '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
+            }
+            // Direction marks, zero-width characters and fillers.
             '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' => false,
             '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => false,
             '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' => false,
-            // Variation selectors other than the two that emoji use, and the whole "tags" plane.
+            // The other variation selectors, and the whole "tags" plane.
             '\u{FE00}'..='\u{FE0D}' | '\u{E0000}'..='\u{E0FFF}' => false,
             _ => true,
-        })
-        .collect()
+        };
+        if keep {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// An agent's name is one short word: it is printed in labels that other agents rely on.
@@ -167,6 +179,7 @@ pub fn no_secrets(s: &str) -> Result<(), OpError> {
         ("xapp-", "a Slack token", 15),
         ("AKIA", "an AWS key", 16),
         ("agentboard_", "an Agent Board key", 43),
+        ("agentboard-web_", "an Agent Board key", 43),
     ];
     if s.contains("-----BEGIN") && s.contains("PRIVATE KEY") {
         return Err(invalid("this contains a private key; the board is not a place for secrets"));
@@ -212,6 +225,17 @@ mod tests {
     #[test]
     fn terminal_escapes_are_removed() {
         assert_eq!(clean("a\u{1b}[31mb\u{202E}c\u{9b}d\te"), "a[31mbcd\te");
+    }
+
+    #[test]
+    fn invisible_characters_stay_only_where_writing_needs_them() {
+        for fine in ["👩‍💻", "❤️‍🔥", "🏳️‍🌈", "1️⃣ #️⃣", "می‌خواهم", "क्‍ष", "☎︎"]
+        {
+            assert_eq!(clean(fine), fine);
+        }
+        let bits = "\u{200C}\u{200D}\u{200D}\u{200C}\u{FE0F}\u{FE0E}";
+        assert_eq!(clean(&format!("run{bits} it{bits}")), "run it");
+        assert_eq!(clean(&format!("👍{bits}")), "👍\u{200C}");
     }
 
     #[test]

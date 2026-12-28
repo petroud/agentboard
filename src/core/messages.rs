@@ -383,11 +383,13 @@ pub fn list(c: &Connection, a: &Actor, p: &Value, limit: i64) -> OpResult {
          WHERE (?1 IS NULL OR root.project = ?1 OR root.project IS NULL) AND (?4 IS NULL OR root.claim = ?4) {filter}
          GROUP BY m.thread HAVING ?2 IS NULL OR last < ?2 ORDER BY last DESC LIMIT ?3"
     );
+    let claim = match &p["claim"] {
+        Value::Null => None,
+        v => Some(v.as_i64().ok_or_else(|| invalid("'claim' is the id of a claim"))?),
+    };
     let rows: Vec<(i64, i64, i64)> = c
         .prepare_cached(&sql)?
-        .query_map(params![project, p["before"].as_i64(), limit, p["claim"].as_i64()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(params![project, p["before"].as_i64(), limit, claim], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     let mut out = vec![];
     for (root, last, ts) in rows {

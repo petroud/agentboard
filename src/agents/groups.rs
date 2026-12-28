@@ -29,7 +29,11 @@ pub fn ours(handler: &Value, agent: &str) -> bool {
 fn split(command: &str) -> Option<(String, String)> {
     let (program, rest) = match command.chars().next()? {
         '\'' => {
-            let end = command.find("' ")?;
+            // A quote in the path is written '\'' and may have a space after it.
+            let mut end = 1 + command[1..].find('\'')?;
+            while command[end..].starts_with("'\\''") {
+                end += 4 + command[end + 4..].find('\'')?;
+            }
             (command[1..end].replace("'\\''", "'"), &command[end + 1..])
         }
         '"' => {

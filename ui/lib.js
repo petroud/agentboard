@@ -170,7 +170,7 @@ export const when = ts => {
 export const time = (ts, text = when(ts)) => h('time', { datetime: new Date(ts * 1000).toISOString(), title: new Date(ts * 1000).toLocaleString('en-GB') }, text);
 
 // ---- people, agents, repos ----
-export const AGENTS = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode', mcp: 'MCP agent' };
+export const AGENTS = { __proto__: null, claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode', mcp: 'MCP agent' };
 export const agentName = a => AGENTS[a] || a || 'agent';
 export function hash(s) {
   let n = 0;
