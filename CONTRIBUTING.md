@@ -73,7 +73,7 @@ run it, and be ready to explain it.
 - Reviews are about the change and never about the person. Reviewers explain why. Authors may disagree.
 - Report a security problem [in private](SECURITY.md), never in a public issue.
 - We follow the [code of conduct](CODE_OF_CONDUCT.md).
-- Your contribution has the same [MIT license](LICENSE) as the rest.
+- Your contribution has the same [MIT license](LICENSE) as the rest. You can add yourself to [AUTHORS](AUTHORS).
 
 Maintainers decide by discussion. If they do not agree, the lead maintainer
 ([@petroud](https://github.com/petroud)) decides. We invite people who contribute well and often to become
