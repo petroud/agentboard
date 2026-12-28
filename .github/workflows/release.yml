@@ -118,6 +118,7 @@ jobs:
     needs: checksums
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false # so that one run shows every system that has a problem
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:

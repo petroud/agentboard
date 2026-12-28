@@ -28,8 +28,10 @@ Object.assign(env, { AGENTBOARD_HOME: join(temp, 'board'), AGENTBOARD_INSTALL_DI
 function run(command, args) {
   return new Promise((resolve, reject) => {
     let output = '';
-    // npm and npx are .cmd files on Windows, and those need a shell.
-    const child = spawn(command, args, { env, cwd: temp, stdio: ['ignore', 'pipe', 'inherit'], shell: process.platform === 'win32' && /^np[mx]$/.test(command) });
+    // npm and npx are .cmd files on Windows. Those need a shell, and Node does not quote for a shell.
+    const shell = process.platform === 'win32' && /^np[mx]$/.test(command);
+    const quoted = shell ? args.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)) : args;
+    const child = spawn(command, quoted, { env, cwd: temp, stdio: ['ignore', 'pipe', 'inherit'], shell });
     child.stdout.on('data', (data) => (output += data));
     child.on('error', reject);
     child.on('close', (code) => (code === 0 ? resolve(output.trim()) : reject(new Error(`${command} ${args.join(' ')} ended with ${code}\n${output}`))));
