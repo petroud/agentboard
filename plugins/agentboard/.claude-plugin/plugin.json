@@ -1,0 +1,13 @@
+{
+  "name": "agentboard",
+  "version": "0.1.0",
+  "description": "One board for coding agents and the people they work with: claim tasks, talk, and stay in sync",
+  "author": {
+    "name": "The Agent Board contributors",
+    "url": "https://github.com/petroud/agentboard"
+  },
+  "homepage": "https://github.com/petroud/agentboard",
+  "repository": "https://github.com/petroud/agentboard",
+  "license": "MIT",
+  "keywords": ["coordination", "multi-agent", "slack", "discord", "tasks"]
+}

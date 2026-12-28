@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &cache
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  msrv:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cache
+      - name: Check with the rust-version of Cargo.toml
+        run: |
+          msrv="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked --all-targets
+
+  scripts:
+    name: Launcher, installer and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No tokens in the repository
+        run: scripts/check-secrets.sh
+      # SC1010: `done` is also an agentboard command.
+      - run: shellcheck --severity=warning --exclude=SC1010 install.sh scripts/*.sh
+      - run: scripts/test-bump.sh
+      - name: The version files and the changelog are ready for a release
+        run: scripts/bump.sh --dry-run 99.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 18
+      - run: npm test --prefix npm
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm test --prefix npm
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    env:
+      AGENTBOARD_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/agentboard
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cache
+      - name: Build the program the way a release does
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Smoke test
+        if: hashFiles('scripts/smoke.sh') != ''
+        run: scripts/smoke.sh "$AGENTBOARD_BIN"
+      - name: Run the image behind HTTPS with deploy/compose.yaml
+        env:
+          DOMAIN: localhost
+        run: |
+          mkdir -p dist
+          tar -czf dist/agentboard-x86_64-unknown-linux-musl.tar.gz -C "$(dirname "$AGENTBOARD_BIN")" agentboard
+          docker build --build-arg BINARY=prebuilt -t ghcr.io/petroud/agentboard:latest .
+          docker compose -f deploy/compose.yaml up --detach --wait
+          test "$(curl -fsSk --retry 10 --retry-all-errors https://localhost/healthz)" = ok
+          docker compose -f deploy/compose.yaml logs hub | grep -F 'https://localhost/join#'
+      - name: Logs of the containers
+        if: failure()
+        env:
+          DOMAIN: localhost
+        run: docker compose -f deploy/compose.yaml logs
+
+  # Slow, and macOS and Windows minutes cost 10 and 2 times as much in a private repository.
+  # There, a pull request gets these two only with the label `full-ci`.
+  other-systems:
+    name: ${{ matrix.os }}
+    if: &full github.event_name == 'push' || !github.event.repository.private || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cache
+      - run: cargo test --locked
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm test --prefix npm
+
+  image:
+    name: Image from source
+    if: *full
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t agentboard .
+      - run: docker run --rm --entrypoint agentboard agentboard --version
+
+  # The one check to require in branch protection: skipped jobs are fine, failed ones are not.
+  ok:
+    name: CI passed
+    if: always()
+    needs: [rust, msrv, scripts, e2e, other-systems, image]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$FAILED" = false
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}

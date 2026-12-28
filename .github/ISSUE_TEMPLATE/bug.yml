@@ -1,0 +1,50 @@
+name: Something is broken
+description: Agent Board did something wrong, or didn't do what the docs say.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you paste anything, take out tokens (`agentboard_…`, `xoxb-…`), invite links and private messages.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. agentboard up
+        2. agentboard claim web '#12' "…"
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `agentboard --version` prints
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, macOS, Windows, Docker]
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it show?
+      multiple: true
+      options: [Command line, Web UI, Agent hooks or MCP, Slack, Discord, Installing or updating, Sharing a board (hub)]
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or logs
+      description: From the terminal, or from `agentboard.log` in `~/.agentboard`
+      render: text

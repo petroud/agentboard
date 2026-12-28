@@ -1,0 +1,300 @@
+//! OpenAI Codex: hooks in `~/.codex/hooks.json` (or `config.toml`, where that already has
+//! some), a few lines in `~/.codex/AGENTS.md` and a skill.
+//! <https://learn.chatgpt.com/docs/hooks>
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+
+use super::files::{Block, Plan, read, read_json};
+use super::{Agent, Options, Reply, SKILL, groups, instructions, text};
+use crate::hook::{Call, Event};
+
+pub const AGENT: Agent = Agent {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    folders: |o| vec![o.codex.clone()],
+    install,
+    uninstall,
+    installed,
+    problems,
+    read: read_call,
+    write,
+    silent: "",
+    wait: Duration::ZERO,
+    hint: SANDBOX,
+    finds_agentboard: false,
+};
+
+/// The board is outside the folders that Codex lets commands write to. Setup doesn't change
+/// what Codex allows; docs/agents.md has a rule for people who want that.
+const SANDBOX: &str = "\nYour sandbox keeps commands away from the board. If `agentboard` can't open or reach it, ask to run that command outside the sandbox.\n";
+
+const APPROVE: &str =
+    "Codex asks before it runs new hooks: start codex, type /hooks and approve the ones from agentboard";
+
+fn hooks_json(o: &Options) -> PathBuf {
+    o.codex.join("hooks.json")
+}
+fn config_toml(o: &Options) -> PathBuf {
+    o.codex.join("config.toml")
+}
+fn skill(o: &Options) -> PathBuf {
+    o.home.join(".agents").join("skills").join("agentboard").join("SKILL.md")
+}
+
+/// The command never changes across updates: Codex asks again for one that does.
+fn hooks(o: &Options) -> Vec<(&'static str, Value)> {
+    let command = groups::shell(&o.binary, "hook codex");
+    // Codex allows SessionEnd three seconds at most.
+    [("SessionStart", 30), ("UserPromptSubmit", 15), ("PostToolUse", 10), ("Stop", 15), ("SessionEnd", 3)]
+        .map(|(event, timeout)| (event, json!({"type": "command", "command": command, "timeout": timeout})))
+        .to_vec()
+}
+
+fn read_toml(path: &Path) -> Result<Option<(String, DocumentMut)>> {
+    let Some(text) = read(path)? else { return Ok(None) };
+    let doc = text.parse::<DocumentMut>().with_context(|| {
+        format!("{} is not valid TOML, so it is left as it is. Fix it and try again", path.display())
+    })?;
+    Ok(Some((text, doc)))
+}
+
+/// `[hooks]` in the same shape as in hooks.json. `state` is Codex's own record of approvals.
+fn toml_hooks(doc: &DocumentMut) -> Value {
+    let mut out = serde_json::Map::new();
+    for (event, item) in doc.get("hooks").and_then(Item::as_table_like).into_iter().flat_map(|t| t.iter()) {
+        if event != "state" {
+            out.insert(event.into(), to_json(item));
+        }
+    }
+    json!({"hooks": out})
+}
+
+fn to_json(item: &Item) -> Value {
+    fn scalar(v: &toml_edit::Value) -> Value {
+        use toml_edit::Value as T;
+        match v {
+            T::String(s) => json!(s.value()),
+            T::Integer(n) => json!(n.value()),
+            T::Float(n) => json!(n.value()),
+            T::Boolean(b) => json!(b.value()),
+            T::Datetime(d) => json!(d.value().to_string()),
+            T::Array(a) => a.iter().map(scalar).collect(),
+            T::InlineTable(t) => {
+                t.iter().map(|(k, v)| (k.to_string(), scalar(v))).collect::<serde_json::Map<_, _>>().into()
+            }
+        }
+    }
+    let table = |t: &Table| Value::Object(t.iter().map(|(k, v)| (k.to_string(), to_json(v))).collect());
+    match item {
+        Item::None => Value::Null,
+        Item::Value(v) => scalar(v),
+        Item::Table(t) => table(t),
+        Item::ArrayOfTables(a) => a.iter().map(table).collect(),
+    }
+}
+
+/// Codex reads both files but warns when both have hooks, so ours join what is there.
+fn in_toml(o: &Options) -> Result<bool> {
+    let json = read_json(&hooks_json(o))?.map(|d| d.value()).unwrap_or_default();
+    let has_events = |v: &Value| v["hooks"].as_object().is_some_and(|h| !h.is_empty());
+    let Some((_, doc)) = read_toml(&config_toml(o))? else { return Ok(false) };
+    let toml = toml_hooks(&doc);
+    if groups::present(&json, AGENT.id) || groups::present(&toml, AGENT.id) {
+        return Ok(groups::present(&toml, AGENT.id));
+    }
+    // `hooks = { … }` on one line can't be added to without rewriting it.
+    let tables = doc
+        .get("hooks")
+        .and_then(Item::as_table)
+        .is_some_and(|t| t.iter().all(|(k, v)| k == "state" || v.is_array_of_tables()));
+    Ok(has_events(&toml) && !has_events(&json) && tables)
+}
+
+fn install(plan: &mut Plan, o: &Options) -> Result<()> {
+    if in_toml(o)? {
+        install_toml(plan, o)?
+    } else {
+        install_json(plan, o)?
+    }
+    let agents = o.codex.join("AGENTS.md");
+    Block(&instructions(o)).install(plan, &agents, "")?;
+    plan.own(&skill(o), SKILL, "")
+}
+
+fn install_json(plan: &mut Plan, o: &Options) -> Result<()> {
+    let path = hooks_json(o);
+    let doc = read_json(&path)?;
+    let before = doc.as_ref().map(|d| d.text().to_string());
+    let mut doc = doc.map_or_else(|| super::json::Doc::parse(""), Ok)?;
+    let ours = groups::present(&doc.value(), AGENT.id);
+    groups::sync(&mut doc, &path, AGENT.id, &hooks(o))?;
+    let note = if before.as_deref() == Some(doc.text()) { "" } else { APPROVE };
+    plan.edit(&path, before, doc.text().into(), ours, note);
+    Ok(())
+}
+
+fn install_toml(plan: &mut Plan, o: &Options) -> Result<()> {
+    let path = config_toml(o);
+    let (before, mut doc) = read_toml(&path)?.context("no config.toml")?;
+    let ours = groups::present(&toml_hooks(&doc), AGENT.id);
+    let table = doc["hooks"].as_table_mut().context("[hooks] is not a table")?;
+    for (event, handler) in hooks(o) {
+        let command = text(&handler, "command");
+        let timeout = handler["timeout"].as_i64().unwrap_or(10);
+        let groups = table.entry(event).or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
+        let Some(groups) = groups.as_array_of_tables_mut() else {
+            bail!("{} has a \"hooks.{event}\" that is not a list, so it is left as it is", path.display());
+        };
+        let mine = groups.iter_mut().find_map(|g| {
+            let handlers = g.get_mut("hooks")?.as_array_of_tables_mut()?;
+            handlers.iter_mut().find(|h| groups::ours(&to_json(&Item::Table((*h).clone())), AGENT.id))
+        });
+        if let Some(h) = mine {
+            // Untouched when it already says the same: that keeps the file as it is.
+            if h.get("command").and_then(Item::as_str) != Some(command) {
+                h["command"] = value(command);
+            }
+            if h.get("timeout").and_then(Item::as_integer) != Some(timeout) {
+                h["timeout"] = value(timeout);
+            }
+            continue;
+        }
+        let mut handler = Table::new();
+        handler["type"] = value("command");
+        handler["command"] = value(command);
+        handler["timeout"] = value(timeout);
+        let mut handlers = ArrayOfTables::new();
+        handlers.push(handler);
+        let mut group = Table::new();
+        group.insert("hooks", Item::ArrayOfTables(handlers));
+        groups.push(group);
+    }
+    let after = doc.to_string();
+    let note = if before == after { "" } else { APPROVE };
+    plan.edit(&path, Some(before), after, ours, note);
+    Ok(())
+}
+
+fn uninstall(plan: &mut Plan, o: &Options) -> Result<()> {
+    groups::uninstall(plan, &hooks_json(o), AGENT.id)?;
+    uninstall_toml(plan, &config_toml(o))?;
+    Block::uninstall(plan, &o.codex.join("AGENTS.md"))?;
+    plan.disown(&skill(o))
+}
+
+fn uninstall_toml(plan: &mut Plan, path: &Path) -> Result<()> {
+    let Some((before, mut doc)) = read_toml(path)? else { return Ok(()) };
+    if !groups::present(&toml_hooks(&doc), AGENT.id) {
+        return Ok(());
+    }
+    let table = doc["hooks"].as_table_mut().context("[hooks] is not a table")?;
+    let events: Vec<String> = table.iter().map(|(k, _)| k.to_string()).filter(|k| k != "state").collect();
+    for event in events {
+        let Some(groups) = table.get_mut(&event).and_then(Item::as_array_of_tables_mut) else { continue };
+        let was = groups.len();
+        for g in groups.iter_mut() {
+            if let Some(h) = g.get_mut("hooks").and_then(Item::as_array_of_tables_mut) {
+                h.retain(|h| !groups::ours(&to_json(&Item::Table(h.clone())), AGENT.id));
+            }
+        }
+        groups.retain(|g| g.get("hooks").and_then(Item::as_array_of_tables).is_none_or(|h| !h.is_empty()));
+        if groups.len() < was && groups.is_empty() {
+            table.remove(&event);
+        }
+    }
+    let after = doc.to_string();
+    let rest = to_json(doc.as_item());
+    let same = |backup: &str| backup.parse::<DocumentMut>().is_ok_and(|b| to_json(b.as_item()) == rest);
+    plan.undo(path, before, after.clone(), after.trim().is_empty(), same);
+    Ok(())
+}
+
+fn installed(o: &Options) -> bool {
+    let json = read_json(&hooks_json(o)).ok().flatten().is_some_and(|d| groups::present(&d.value(), AGENT.id));
+    json || read_toml(&config_toml(o)).ok().flatten().is_some_and(|(_, d)| groups::present(&toml_hooks(&d), AGENT.id))
+}
+
+fn problems(o: &Options) -> Vec<String> {
+    let mut out = Vec::new();
+    let config = read_toml(&config_toml(o)).ok().flatten().map(|(_, d)| to_json(d.as_item())).unwrap_or_default();
+    if config["features"]["hooks"] == false {
+        out.push(format!("Codex's hooks are off: hooks = false under [features] in {}", config_toml(o).display()));
+    }
+    if let Some(n) = unapproved(o, &config).filter(|n| *n > 0) {
+        out.push(format!(
+            "{n} of the Codex hooks {} approved yet. {APPROVE}",
+            if n == 1 { "is not" } else { "are not" }
+        ));
+    }
+    let other = o.codex.join("AGENTS.override.md");
+    if other.exists() {
+        out.push(format!("{} hides AGENTS.md from Codex, and with it the lines about agentboard", other.display()));
+    }
+    out
+}
+
+/// How many of our hooks Codex has no approval for. It keeps them in config.toml, by file,
+/// event and position.
+fn unapproved(o: &Options, config: &Value) -> Option<usize> {
+    let json = in_toml(o).ok().filter(|t| !t).is_some();
+    let path = if json { hooks_json(o) } else { config_toml(o) };
+    let doc = if json { read_json(&path).ok()??.value() } else { toml_hooks(&read_toml(&path).ok()??.1) };
+    let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let mut missing = 0;
+    for (event, _) in hooks(o) {
+        let snake: String = event
+            .char_indices()
+            .map(|(i, c)| {
+                if c.is_uppercase() && i > 0 { format!("_{}", c.to_lowercase()) } else { c.to_lowercase().to_string() }
+            })
+            .collect();
+        for (g, h) in groups::places(&doc, event, AGENT.id) {
+            let approved = [&path, &real].iter().any(|p| {
+                config["hooks"]["state"][format!("{}:{snake}:{g}:{h}", p.display())]["trusted_hash"].is_string()
+            });
+            missing += usize::from(!approved);
+        }
+    }
+    Some(missing)
+}
+
+fn read_call(v: &Value, wait: bool) -> Option<Call> {
+    // Subagents use the session id of the session that started them, but it is that one's
+    // messages they would take away.
+    if wait || !text(v, "agent_id").is_empty() {
+        return None;
+    }
+    let event = match text(v, "hook_event_name") {
+        "SessionStart" => Event::Start,
+        "UserPromptSubmit" => Event::Prompt,
+        "PostToolUse" => Event::Tool,
+        // Kept going by a hook already: let it finish, or it could go on forever.
+        "Stop" if v["stop_hook_active"] != true => Event::Idle,
+        "SessionEnd" => Event::End,
+        _ => return None,
+    };
+    Some(Call {
+        agent: AGENT.id,
+        event,
+        session: text(v, "session_id").into(),
+        cwd: text(v, "cwd").into(),
+        fresh: event == Event::Start && text(v, "source") != "resume",
+    })
+}
+
+fn write(call: &Call, text: String, _: bool) -> Reply {
+    let event = match call.event {
+        Event::Start => "SessionStart",
+        Event::Prompt => "UserPromptSubmit",
+        Event::Tool => "PostToolUse",
+        Event::Idle => return Reply::json(json!({"decision": "block", "reason": text})),
+        Event::End => return Reply::default(),
+    };
+    Reply::json(json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+}

@@ -1,0 +1,14 @@
+# Only what `cargo build` needs, and dist/ for the prebuilt way.
+.git
+.github
+target
+npm
+docs
+deploy
+tests
+scripts
+**/node_modules
+**/.env
+**/*.env
+**/*.db
+**/*.db-*

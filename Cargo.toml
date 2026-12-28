@@ -1,0 +1,43 @@
+[package]
+name = "agentboard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "One board for coding agents and the people they work with: claim tasks, talk, and stay in sync."
+license = "MIT"
+repository = "https://github.com/petroud/agentboard"
+readme = "README.md"
+keywords = ["agents", "mcp", "claude", "codex", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/build.rs", "/src", "/ui", "/assets/rules", "/skills", "/plugins", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+
+[[bin]]
+name = "agentboard"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
+tokio-stream = "0.1"
+toml_edit = "0.23"
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,11 @@
+/target
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.env
+!example.env
+.DS_Store
+/dist
+npm/checksums.json

@@ -1,0 +1,198 @@
+//! What a coding agent's hooks do: tell the board the session is alive, and bring back
+//! what the agent should know now. `src/agents` translates to each agent's own format.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::client::{Client, Target};
+use crate::config;
+use crate::core::{Kind, now};
+use crate::render;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Start,
+    Prompt,
+    Tool,
+    /// The agent finished its turn.
+    Idle,
+    End,
+}
+
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub agent: &'static str,
+    pub event: Event,
+    pub session: String,
+    pub cwd: PathBuf,
+    /// A new session, or one whose context was reset: give the full briefing.
+    pub fresh: bool,
+}
+
+const BRIEFING: &str = include_str!("../assets/rules/agent.md");
+/// On a hub, look for messages after a tool call at most this often.
+const HUB_EVERY: i64 = 10;
+
+fn client(call: &Call, timeout: Duration) -> Option<Client> {
+    let mut c = Client::open_as(Kind::Agent, timeout).ok()?;
+    c.actor.session = Some(call.session.clone());
+    c.actor.agent = Some(call.agent.to_string());
+    Some(c)
+}
+
+fn valid(session: &str) -> bool {
+    (1..=128).contains(&session.len())
+        && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Text to add to the agent's context, if there is any.
+pub fn run(call: &Call) -> Option<String> {
+    if !valid(&call.session) {
+        return None;
+    }
+    let c = client(call, Duration::from_secs(4))?;
+    match call.event {
+        Event::End => {
+            c.call("session.end", json!({})).ok();
+            std::fs::remove_file(stamp(&call.session)).ok();
+            None
+        }
+        Event::Start => {
+            autostart(&c);
+            begin(&c, call);
+            if call.fresh { briefing(&c, call) } else { news(&c) }
+        }
+        Event::Tool => {
+            if !due(&c, call) {
+                return None;
+            }
+            if let Some(b) = c.local()
+                && !b.session_has_news(&call.session)
+            {
+                return None;
+            }
+            news(&c)
+        }
+        Event::Prompt | Event::Idle => {
+            if c.call("session.beat", json!({"active": call.event == Event::Prompt})).is_err() {
+                begin(&c, call); // hooks were installed while this session was running
+            }
+            news(&c)
+        }
+    }
+}
+
+fn begin(c: &Client, call: &Call) {
+    let repo = config::repo_at(&call.cwd).map(|r| r.0);
+    c.call("session.start", json!({"repo": repo})).ok();
+}
+
+fn news(c: &Client) -> Option<String> {
+    unread(c, false)
+}
+
+fn unread(c: &Client, idle: bool) -> Option<String> {
+    let list = c.call("inbox", json!({"idle": idle})).ok()?;
+    let list = list.as_array().filter(|l| !l.is_empty())?;
+    Some(render::for_agent(list, &c.actor.person))
+}
+
+fn briefing(c: &Client, call: &Call) -> Option<String> {
+    let repo = config::repo_at(&call.cwd).map(|r| r.0);
+    let project = c.call("projects", json!({})).ok().and_then(|list| project_of(&list, repo.as_deref()?));
+    let status = c.call("status", json!({"project": project})).ok()?;
+    let rules = c.call("rules.text", json!({"project": project})).ok();
+    let mut out = BRIEFING.trim().to_string();
+    if let Some(r) = rules.as_ref().and_then(|r| r["text"].as_str()).filter(|r| !r.is_empty()) {
+        out += "\n\n## House rules of this team\n\n";
+        out += r.trim_end();
+    }
+    out += "\n\n## The board now\n\n";
+    out += &format!(
+        "You work for {}. Repo: {}. Project: {}.\n",
+        c.actor.person,
+        repo.as_deref().unwrap_or("none here"),
+        project.as_deref().unwrap_or("none, so you see every project")
+    );
+    out += &render::claims_for_agent(&status["claims"], &c.actor);
+    if let Some(n) = news(c) {
+        out += "\n";
+        out += &n;
+    }
+    Some(out)
+}
+
+pub fn project_of(projects: &Value, repo: &str) -> Option<String> {
+    projects.as_array()?.iter().find_map(|p| {
+        let has =
+            p["repos"].as_array()?.iter().any(|r| r["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(repo)));
+        has.then(|| p["id"].as_str().map(String::from)).flatten()
+    })
+}
+
+fn stamp(session: &str) -> PathBuf {
+    config::home().join("run").join(format!("{session}.last"))
+}
+
+/// A hub is asked at most every few seconds; the local board is cheap enough to ask always.
+fn due(c: &Client, call: &Call) -> bool {
+    if c.local().is_some() {
+        return true;
+    }
+    let path = stamp(&call.session);
+    let last: i64 = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if now() - last < HUB_EVERY {
+        return false;
+    }
+    config::write_private(&path, &now().to_string()).ok();
+    true
+}
+
+/// Block until something arrives for this idle session. Gives up when the session goes back
+/// to work or ends, another waiter takes over, the agent quits, or after `max`.
+pub fn wait(call: &Call, max: Duration) -> Option<String> {
+    if !valid(&call.session) {
+        return None;
+    }
+    let c = client(call, Duration::from_secs(15))?;
+    let turn = match c.call("session.wait", json!({})) {
+        Ok(v) => v["turn"].as_i64()?,
+        Err(_) => {
+            begin(&c, call);
+            c.call("session.wait", json!({})).ok()?["turn"].as_i64()?
+        }
+    };
+    let started = Instant::now();
+    let every = if c.local().is_some() { Duration::from_secs(2) } else { Duration::from_secs(8) };
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    while started.elapsed() < max {
+        #[cfg(unix)]
+        if std::os::unix::process::parent_id() != parent {
+            return None; // the agent is gone
+        }
+        match c.call("session.waiting", json!({"turn": turn})) {
+            Ok(v) if v["wait"] == false => return None,
+            Ok(_) => {
+                if let Some(text) = unread(&c, true) {
+                    return Some(text);
+                }
+            }
+            Err(e) if e.code == "unauthorized" => return None,
+            Err(_) => {} // the hub is away for a moment
+        }
+        std::thread::sleep(every);
+    }
+    None
+}
+
+/// With chat connected on a local board, someone has to carry the messages: start the
+/// server when it isn't running.
+fn autostart(c: &Client) {
+    let Target::Local(board) = &c.target else { return };
+    if board.has_connectors() && !crate::server::running() {
+        crate::server::start_in_background(None).ok();
+    }
+}

@@ -1,0 +1,28 @@
+name: New agent support
+description: Connect a coding agent that Agent Board doesn't know yet.
+labels: [enhancement, agent]
+body:
+  - type: markdown
+    attributes:
+      value: Any agent that speaks MCP can already use a board. This is for the full thing, where board messages reach the agent while it works.
+  - type: input
+    id: agent
+    attributes:
+      label: Which agent?
+      placeholder: Name and link
+    validations:
+      required: true
+  - type: textarea
+    id: hooks
+    attributes:
+      label: How can other programs reach it?
+      description: Hooks or plugins (when they run, and whether their output reaches the model), MCP, rules files such as AGENTS.md, and where it keeps its configuration. Links to its docs are best.
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I use this agent and can test it
+        - label: I would like to write it

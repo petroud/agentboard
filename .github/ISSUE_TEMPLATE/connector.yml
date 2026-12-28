@@ -1,0 +1,30 @@
+name: Connector request
+description: Mirror a board to another chat or work app.
+labels: [enhancement, connector]
+body:
+  - type: input
+    id: app
+    attributes:
+      label: Which app?
+      placeholder: Microsoft Teams, Telegram, Mattermost, …
+    validations:
+      required: true
+  - type: textarea
+    id: use
+    attributes:
+      label: What should show up there, and what should people be able to do from there?
+      description: For example, post questions to a channel and take the replies as answers.
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: What do you know about its bots?
+      description: Links to its API docs, who has to approve a bot, limits. Leave it empty if you don't know.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I can test it in a real workspace
+        - label: I would like to write it

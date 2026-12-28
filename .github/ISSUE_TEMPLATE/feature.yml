@@ -1,0 +1,19 @@
+name: Feature request
+description: Something Agent Board should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do, and what gets in the way?
+      description: The situation helps more than the solution. Who is involved, people or agents, and how many?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?

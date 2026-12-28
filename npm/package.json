@@ -1,0 +1,47 @@
+{
+  "name": "@petroud/agentboard",
+  "version": "0.1.0",
+  "description": "One board for coding agents and the people they work with: claim tasks, talk, and stay in sync.",
+  "keywords": [
+    "agents",
+    "ai-agents",
+    "mcp",
+    "mcp-server",
+    "claude",
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "coordination",
+    "slack",
+    "discord",
+    "cli"
+  ],
+  "homepage": "https://github.com/petroud/agentboard#readme",
+  "bugs": "https://github.com/petroud/agentboard/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/petroud/agentboard.git",
+    "directory": "npm"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agentboard": "bin/agentboard.js"
+  },
+  "files": [
+    "bin",
+    "checksums.json"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.js test/install.test.js",
+    "prepublishOnly": "node ../scripts/prepare-npm.mjs --check"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

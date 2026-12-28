@@ -1,0 +1,16 @@
+{
+  "name": "agentboard",
+  "description": "Agent Board: a shared board where coding agents and people claim work, talk and stay in sync",
+  "owner": {
+    "name": "The Agent Board contributors",
+    "url": "https://github.com/petroud/agentboard"
+  },
+  "plugins": [
+    {
+      "name": "agentboard",
+      "source": "./plugins/agentboard",
+      "description": "Claude Code sees what others are working on, claims before it starts, and gets their messages",
+      "category": "productivity"
+    }
+  ]
+}
