@@ -285,9 +285,10 @@ fn offer_codex_rule(o: &agents::Options) -> Result<bool> {
         return Ok(false);
     };
     eprintln!(
-        "Codex keeps commands in a sandbox that can't reach the board, so it asks you each time.\n\
-         A rule can let it run the everyday ones without asking: {}.\n\
-         Commands that decide something for you, such as approve and rule, still ask. The rule goes in\n  {}",
+        "Codex runs commands in a sandbox that can't reach the board, so it asks you each time.\n\
+         A rule can allow the everyday commands for good:\n  {}\n\
+         Codex still asks before the ones that decide something for you, such as approve and rule.\n\
+         The rule goes in {}, and agentboard setup codex --undo removes it.",
         agents::CODEX_EVERYDAY.join(", "),
         file.display()
     );

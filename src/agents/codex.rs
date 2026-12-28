@@ -33,9 +33,6 @@ pub const AGENT: Agent = Agent {
 /// The board is outside the folders where Codex lets commands write. A person can change that with [`rule`].
 const SANDBOX: &str = "\nYour sandbox keeps commands away from the board. If `agentboard` can't open or reach it, ask to run that command outside the sandbox.\n";
 
-const APPROVE: &str =
-    "Codex asks before it runs new hooks: start codex, type /hooks and approve the ones from agentboard";
-
 fn hooks_json(o: &Options) -> PathBuf {
     o.codex.join("hooks.json")
 }
@@ -273,8 +270,8 @@ fn problems(o: &Options) -> Vec<String> {
     }
     if let Some(n) = unapproved(o, &config).filter(|n| *n > 0) {
         out.push(format!(
-            "{n} of the Codex hooks {} approved yet. {APPROVE}",
-            if n == 1 { "is not" } else { "are not" }
+            "Codex waits for your approval of {n} new hook{}: start codex, type /hooks and approve the ones from agentboard",
+            if n == 1 { "" } else { "s" }
         ));
     }
     let other = o.codex.join("AGENTS.override.md");

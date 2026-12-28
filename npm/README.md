@@ -18,6 +18,14 @@ Setup works with Claude Code, Codex, Antigravity and opencode. Other agents can 
 If you only want to look, run `npx @petroud/agentboard demo`. It opens a board with a made-up team, in a
 temporary folder.
 
+To run the board in Docker, use `npx @petroud/agentboard setup --docker`. Your agent can also install it for you.
+Paste this:
+
+```
+Install Agent Board on this machine. Follow
+https://raw.githubusercontent.com/petroud/agentboard/main/docs/agent-install.md
+```
+
 To get the `agentboard` command, install the package:
 
 ```sh

@@ -51,6 +51,10 @@ pkg-fmt = "zip"
 debug = 0
 incremental = false
 
+# The tests send thousands of messages. Without this, most of their time goes to an unoptimized SQLite.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

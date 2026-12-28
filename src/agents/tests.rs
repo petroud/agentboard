@@ -645,7 +645,7 @@ fn codex_says_when_hooks_wait_for_approval() {
     let o = options(home.path());
     install("codex", &o).unwrap();
     let problems = status("codex", &o).problems;
-    assert!(problems.len() == 1 && problems[0].starts_with("5 of the Codex hooks are not approved"), "{problems:?}");
+    assert!(problems.len() == 1 && problems[0].contains("approval of 5 new hooks"), "{problems:?}");
     let file = home.path().join(".codex/hooks.json").canonicalize().unwrap();
     let mut config = toml_edit::DocumentMut::new();
     config["hooks"]["state"] = toml_edit::table();
@@ -798,11 +798,11 @@ fn texts_are_in_step() {
     assert_eq!(shape(&hooks), shape(&ours));
 }
 
-/// Runs the tests of the opencode plugin, which use fakes of both plugin interfaces.
-#[test]
-fn opencode_plugin() {
+/// Runs the tests of the opencode plugin, which use fakes of both plugin interfaces. They wait on real timers,
+/// so each interface gets its own test, and both run at the same time.
+fn opencode_plugin(names: &str) {
     let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agents/opencode.test.mjs");
-    match std::process::Command::new("node").arg("--test").arg(test).output() {
+    match std::process::Command::new("node").args(["--test", "--test-name-pattern", names]).arg(test).output() {
         Ok(out) => assert!(
             out.status.success(),
             "{}\n{}",
@@ -811,4 +811,17 @@ fn opencode_plugin() {
         ),
         Err(e) => eprintln!("skipped, node does not start: {e}"),
     }
+}
+
+#[test]
+fn opencode_plugin_version_1() {
+    opencode_plugin("^1:");
+}
+
+#[test]
+fn opencode_plugin_version_2_and_the_rest() {
+    let all = include_str!("opencode.test.mjs").lines().filter_map(|l| l.strip_prefix("test(\""));
+    let missed = all.filter(|name| !["1:", "2:", "a "].iter().any(|start| name.starts_with(start)));
+    assert_eq!(missed.collect::<Vec<_>>(), [""; 0], "add these to one of the two patterns");
+    opencode_plugin("^(2:|a )");
 }
