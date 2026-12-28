@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.petroud/agentboard",
+  "title": "Agent Board",
+  "description": "One board for coding agents and people: claim tasks, talk, ask, review, stay in sync.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/petroud/agentboard",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@petroud/agentboard",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" },
+      "packageArguments": [{ "type": "positional", "value": "mcp" }]
+    }
+  ]
+}

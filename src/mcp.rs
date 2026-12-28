@@ -203,6 +203,11 @@ fn inbox(host: &dyn Host, idle: bool) -> Option<String> {
     Some(as_tools(&render::for_agent(list, &host.person())))
 }
 
+/// Whom the text is for: an agent of this person, in a session that the board may not know.
+fn reader(host: &dyn Host) -> crate::core::Actor {
+    crate::core::Actor::new(&host.person(), crate::core::Kind::Agent, "mcp")
+}
+
 /// The hints name our tools instead of commands.
 fn as_tools(text: &str) -> String {
     text.replace("agentboard send --re ", "send with re=").replace("agentboard show ", "show ")
@@ -225,12 +230,10 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
         }
         Ok(p)
     };
-    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
     Ok(match name {
         "status" => {
             let v = host.call("status", json!({"project": args["project"]}))?;
-            let mut me = crate::core::Actor::new(&host.person(), crate::core::Kind::Agent, "mcp");
-            me.session = None;
+            let me = reader(host);
             let mut out = render::claims_for_agent(&v["claims"], &me, true);
             let people: Vec<String> = v["people"]
                 .as_array()
@@ -255,7 +258,7 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
             if v["claim"].is_null() {
                 format!("FREE: nobody has {}", args["task"].as_str().unwrap_or("it"))
             } else {
-                format!("TAKEN: {}", pretty(&v["claim"]))
+                format!("TAKEN. {}", render::claims_for_agent(&json!([v["claim"]]), &reader(host), true))
             }
         }
         "claim" | "progress" | "done" | "release" | "review" => {
@@ -299,7 +302,12 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
-        "show" => pretty(&host.call("thread", json!({"id": args["id"]}))?),
+        "show" => {
+            let v = host.call("thread", json!({"id": args["id"]}))?;
+            let replies = v["replies"].as_array().into_iter().flatten();
+            let all: Vec<Value> = std::iter::once(&v["root"]).chain(replies).cloned().collect();
+            as_tools(render::fenced(&all, &host.person(), true).trim_start())
+        }
         "rules" => {
             let v = host.call("rules.text", json!({"project": args["project"]}))?;
             let t = v["text"].as_str().unwrap_or("");

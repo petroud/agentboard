@@ -1,8 +1,8 @@
 #!/bin/sh
 # scripts/bump.sh [--dry-run] X.Y.Z
-# Sets the version in Cargo.toml, Cargo.lock, npm/package.json and the plugin, and turns the "Unreleased"
-# section of CHANGELOG.md into X.Y.Z with today's date. A pre-release (X.Y.Z-rc.1) leaves the
-# changelog alone. Shows the changes; with --dry-run it changes nothing.
+# Sets the version in Cargo.toml, Cargo.lock, npm/package.json, server.json and the plugin. It also
+# turns the "Unreleased" section of CHANGELOG.md into X.Y.Z with today's date. A pre-release
+# (X.Y.Z-rc.1) leaves the changelog alone. The script shows the changes. With --dry-run it writes none.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -33,6 +33,9 @@ for file in npm/package.json "$plugin"; do
 	awk -v v="$version" '!done && /^  "version":/ { $0 = "  \"version\": \"" v "\","; done = 1 } { print }' "$file" >"$temp/$file"
 done
 
+# The registry entry has the version twice: its own, and that of the npm package it points at.
+awk -v v="$version" '/^ *"version":/ { sub(/"version": "[^"]*"/, "\"version\": \"" v "\"") } { print }' server.json >"$temp/server.json"
+
 heading="## [$version] - $(date +%Y-%m-%d)"
 case "$version" in
 *-*) cp CHANGELOG.md "$temp/CHANGELOG.md" ;;
@@ -58,7 +61,7 @@ case "$version" in
 esac
 
 changed=''
-for file in Cargo.toml Cargo.lock npm/package.json "$plugin" CHANGELOG.md; do
+for file in Cargo.toml Cargo.lock npm/package.json server.json "$plugin" CHANGELOG.md; do
 	if ! diff -u "$file" "$temp/$file"; then
 		changed=1
 		[ -n "$dry" ] || cat "$temp/$file" >"$file"

@@ -33,6 +33,19 @@ ureq = { version = "3", features = ["json"] }
 [dev-dependencies]
 tempfile = "3"
 
+# `cargo binstall agentboard` downloads the release instead of compiling it.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/agentboard-{ target }{ archive-suffix }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.'cfg(target_os = "linux")']
+pkg-url = "{ repo }/releases/download/v{ version }/agentboard-{ target-arch }-unknown-linux-musl{ archive-suffix }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [profile.dev]
 debug = 0
 incremental = false

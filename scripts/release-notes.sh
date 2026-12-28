@@ -1,7 +1,7 @@
 #!/bin/sh
 # scripts/release-notes.sh X.Y.Z
-# Checks that Cargo.toml, Cargo.lock and npm/package.json all say X.Y.Z, and prints its section
-# of CHANGELOG.md. A pre-release (X.Y.Z-rc.1) uses the section of X.Y.Z, or else "Unreleased".
+# Checks that Cargo.toml, Cargo.lock, npm/package.json, server.json and the plugin all say X.Y.Z.
+# Then it prints the section of X.Y.Z in CHANGELOG.md. A pre-release (X.Y.Z-rc.1) uses the section of X.Y.Z, or else "Unreleased".
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -18,7 +18,9 @@ is() {
 }
 is Cargo.toml "$(awk -F '"' '/^\[/ { on = $0 == "[package]" } on && /^version *=/ { print $2; exit }' Cargo.toml)"
 is Cargo.lock "$(awk -F '"' '/^name = / { on = $2 == "agentboard" } on && /^version = / { print $2; exit }' Cargo.lock)"
-is npm/package.json "$(awk -F '"' '/^  "version":/ { print $4; exit }' npm/package.json)"
+for file in npm/package.json server.json plugins/agentboard/.claude-plugin/plugin.json; do
+	is "$file" "$(awk -F '"' '/^  "version":/ { print $4; exit }' "$file")"
+done
 
 section() {
 	awk -v wanted="$1" '

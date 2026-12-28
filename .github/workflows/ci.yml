@@ -62,6 +62,10 @@ jobs:
         run: scripts/check-secrets.sh
       # SC1010: `done` is also an agentboard command.
       - run: shellcheck --severity=warning --exclude=SC1010 install.sh scripts/*.sh
+      - name: The workflows themselves
+        run: |
+          pipx run actionlint-py==1.7.12.25
+          pipx run zizmor==1.33.1 --offline .github
       - run: scripts/test-bump.sh
       - name: The version files and the changelog are ready for a release
         run: scripts/bump.sh --dry-run 99.0.0
@@ -73,6 +77,8 @@ jobs:
         with:
           node-version: 24
       - run: npm test --prefix npm
+      - name: Links and pictures in the documentation
+        run: node scripts/check-docs.mjs
 
   e2e:
     name: End to end

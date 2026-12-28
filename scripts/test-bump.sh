@@ -13,6 +13,7 @@ printf '[package]\nname = "agentboard"\nversion = "0.1.0"\n\n[dependencies.serde
 printf '[[package]]\nname = "adler"\nversion = "0.1.0"\n\n[[package]]\nname = "agentboard"\nversion = "0.1.0"\n\n[[package]]\nname = "zed"\nversion = "0.1.0"\n' >Cargo.lock
 printf '{\n  "name": "@petroud/agentboard",\n  "version": "0.1.0",\n  "x": { "version": "0.1.0" }\n}\n' >npm/package.json
 printf '{\n  "name": "agentboard",\n  "version": "0.1.0",\n  "license": "MIT"\n}\n' >"$plugin/plugin.json"
+printf '{\n  "name": "io.x/agentboard",\n  "version": "0.1.0",\n  "packages": [\n    {\n      "version": "0.1.0",\n      "x": 1\n    }\n  ]\n}\n' >server.json
 printf '# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Rules\n\n## [0.1.0]\n\n- First\n\n[Unreleased]: https://x.test/compare/v0.1.0...HEAD\n[0.1.0]: https://x.test/tag/v0.1.0\n' >CHANGELOG.md
 
 expect() {
@@ -27,11 +28,11 @@ refuses() {
 		exit 1
 	fi
 }
-count() { cat Cargo.toml Cargo.lock npm/package.json "$plugin/plugin.json" | grep -cF "$1" || true; }
+count() { cat Cargo.toml Cargo.lock npm/package.json server.json "$plugin/plugin.json" | grep -cF "$1" || true; }
 
-before="$(cat Cargo.toml Cargo.lock npm/package.json "$plugin/plugin.json" CHANGELOG.md)"
+before="$(cat Cargo.toml Cargo.lock npm/package.json server.json "$plugin/plugin.json" CHANGELOG.md)"
 ./scripts/bump.sh --dry-run 0.2.0 >/dev/null
-expect 'a dry run changes nothing' "$before" "$(cat Cargo.toml Cargo.lock npm/package.json "$plugin/plugin.json" CHANGELOG.md)"
+expect 'a dry run changes nothing' "$before" "$(cat Cargo.toml Cargo.lock npm/package.json server.json "$plugin/plugin.json" CHANGELOG.md)"
 for bad in 1 v0.2.0 0.2 0.2.0.1 00.2.0 0.2.0-x '0.2.0 '; do refuses ./scripts/bump.sh "$bad"; done
 
 ./scripts/bump.sh 0.1.0 >/dev/null
@@ -39,11 +40,11 @@ expect 'a heading without a date gets one' "## [0.1.0] - $(date +%Y-%m-%d)" "$(g
 expect 'notes leave the links out' '- First' "$(./scripts/release-notes.sh 0.1.0)"
 
 ./scripts/bump.sh 0.2.0-rc.1 >/dev/null
-expect 'a pre-release is set in four places' 4 "$(count 0.2.0-rc.1)"
+expect 'a pre-release is set in five files' 6 "$(count 0.2.0-rc.1)"
 expect 'a pre-release uses the unreleased notes' "$(printf '### Added\n\n- Rules')" "$(./scripts/release-notes.sh v0.2.0-rc.1)"
 
 ./scripts/bump.sh 0.2.0 >/dev/null
-expect 'the release is set in four places' 4 "$(count '"0.2.0"')"
+expect 'the release is set in five files' 6 "$(count '"0.2.0"')"
 expect 'other packages keep their version' 3 "$(count '"0.1.0"')"
 expect 'the changelog has the new heading' "## [Unreleased]
 
