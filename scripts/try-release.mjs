@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Installs a finished release the way people will, before it is published: serves the archives from
-// a local web server and runs them through the npm launcher and install.sh.
+// Tests a finished release before we publish it. It serves the archives from a local web server and installs them
+// with the npm launcher and with install.sh, as people will.
 //   node scripts/try-release.mjs dist      (dist holds the archives and SHA256SUMS)
 import { spawn } from 'node:child_process';
 import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';

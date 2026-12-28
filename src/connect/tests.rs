@@ -1,5 +1,5 @@
-//! The real connectors and the sync engine against small in-process copies of Slack and
-//! Discord: an HTTP server each, with the parts of their APIs that we use.
+//! Tests of the real connectors and the sync engine. Slack and Discord are small fakes inside the test: one
+//! HTTP server each, with the parts of their APIs that we use.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,28 +16,30 @@ use super::*;
 use crate::core::{Actor, Board, Kind, now};
 
 const TOKEN: &str = "xoxb-this-is-the-secret";
-/// Discord's epoch in milliseconds.
+/// Where Discord's ids start to count time, in milliseconds of Unix time.
 const EPOCH: i64 = 1_420_070_400_000;
 
 type Reply = (u16, Vec<(String, String)>, Value);
 type Handler = fn(&mut Service, &str, &str, &HashMap<String, String>, &Value) -> Value;
 
+/// What a fake service holds, and how a test wants it to behave.
 #[derive(Default)]
 struct Service {
-    /// Channel (or Discord thread) → its messages, oldest first.
+    /// Channel, or Discord thread → its posts, oldest first.
     messages: BTreeMap<String, Vec<Value>>,
     /// Discord thread → its channel, and whether it is archived.
     threads: BTreeMap<String, (String, bool)>,
     reactions: Vec<(String, String)>,
     /// Every request: method, path, body.
     log: Vec<(String, String, Value)>,
-    /// Answers to give instead, for requests whose path contains the text; used up in order.
+    /// Answers for requests whose path contains the text. Each one replaces one normal answer, in order.
     failures: Vec<(String, Reply)>,
-    /// Do the next matching request, but lose the answer on the way back.
+    /// Do the next request whose path contains this, but close the connection without an answer.
     lose_answer: Option<String>,
     down: bool,
-    /// Slack refuses posts with this in their blocks.
+    /// Slack refuses a post with this text in its blocks.
     refuse: Option<String>,
+    /// Discord leaves out the text of posts, as it does without the message content intent.
     hide_content: bool,
     counter: u64,
 }
@@ -87,8 +89,7 @@ impl Fake {
         self.lock().log.iter().filter(|(_, p, _)| p.contains(path)).count()
     }
 
-    // What people do in Slack.
-
+    /// A person posts in Slack.
     fn say(&self, user: &str, text: &str, thread: Option<&str>) -> String {
         let mut s = self.lock();
         let ts = s.ts();
@@ -100,7 +101,7 @@ impl Fake {
         ts
     }
 
-    /// What people do in Discord: write in the channel, in a thread, or reply to a message.
+    /// A person posts in Discord: in the channel, in a thread, or as a reply to a post.
     fn write(&self, at: &str, user: &str, text: &str, reply_to: Option<&str>) -> String {
         let mut s = self.lock();
         let id = s.snowflake();
@@ -114,7 +115,7 @@ impl Fake {
         id
     }
 
-    /// Everything the bot said in a channel or thread, as the JSON text it sent.
+    /// The posts of the bot in a channel or thread, in the JSON of the service.
     fn posted(&self, at: &str) -> Vec<Value> {
         let s = self.lock();
         let bot = |m: &&Value| m["bot_id"].is_string() || m["author"]["bot"] == true;
@@ -176,7 +177,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<Service>, handler: Handler) -> std
     };
     if s.lose_answer.as_ref().is_some_and(|p| path.contains(p.as_str())) {
         s.lose_answer = None;
-        return Ok(()); // hang up without a word
+        return Ok(()); // close the connection without an answer
     }
     drop(s);
     let text = answer.to_string();
@@ -301,7 +302,8 @@ fn discord(s: &mut Service, method: &str, path: &str, q: &HashMap<String, String
             let after: u64 = q.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
             let limit: usize = q["limit"].parse().unwrap();
             let newer: Vec<Value> = s.messages[*c].iter().filter(|m| id(m) > after).cloned().collect();
-            // With `after`: the ones right after it. Without: the newest. Newest first in both.
+            // With `after`, Discord returns the posts right after it. Without it, Discord returns the newest
+            // ones. Both lists start with the newest post.
             let skip = if q.contains_key("after") { 0 } else { newer.len().saturating_sub(limit) };
             let mut page: Vec<Value> = newer.into_iter().skip(skip).take(limit).collect();
             page.reverse();
@@ -359,7 +361,7 @@ fn discord(s: &mut Service, method: &str, path: &str, q: &HashMap<String, String
     }
 }
 
-// --- The board on the other side ---------------------------------------------------------
+// --- The board --------------------------------------------------------------------------
 
 struct Setup {
     board: Arc<Board>,
@@ -376,8 +378,8 @@ fn connectors(slack: &Fake, discord: &Fake, kinds: &[&str]) -> HashMap<String, B
     all.into_iter().filter(|c| kinds.contains(&c.kind())).map(|c| (c.kind().to_string(), c)).collect()
 }
 
-/// Ada (Slack U1, Discord 11) and Bob (U2, 12) are linked; project shop is mirrored to the
-/// given services, which have been looked at once.
+/// A board with Ada (Slack U1, Discord 11) and Bob (Slack U2, Discord 12). It syncs the project shop with the
+/// given services. The first round is done, so older posts count as seen.
 fn setup(kinds: &[&str]) -> Setup {
     let board = Arc::new(Board::in_memory());
     board
@@ -416,7 +418,7 @@ impl Setup {
         step(&self.board, &self.connectors)
     }
 
-    /// As if the wait after a failure were over.
+    /// Run a round as if every wait after a failure is over.
     fn later(&self) -> Report {
         self.sql("UPDATE deliveries SET next_try = 0");
         self.step()
@@ -497,7 +499,7 @@ fn a_question_is_posted_answered_by_number_and_updated_everywhere() {
     assert_eq!((m["from"]["person"].as_str(), m["from"]["kind"].as_str()), (Some("bob"), Some("human")));
     assert_eq!(s.board.message(id).unwrap()["answer"]["text"], "Ship it");
 
-    // The cards change, and the answer goes to Discord but not back to Slack.
+    // The cards change. The answer goes to Discord, and it does not go back to Slack.
     let r = s.step();
     assert_eq!((r.edited, r.posted), (2, 1), "{r:?}");
     assert!(s.slack.posted("C1")[0].to_string().contains("Answered by Bob: Ship it"));
@@ -508,7 +510,7 @@ fn a_question_is_posted_answered_by_number_and_updated_everywhere() {
     assert!(copied[0]["content"].as_str().unwrap().contains("💬 Bob on Slack\n**Ship it**"), "{copied:?}");
     assert_eq!(s.slack.posted("C1").len(), 1, "no echo");
 
-    // Ada's agent reads the answer: Bob sees that in Slack.
+    // Ada's agent reads the answer, and Bob sees that in Slack.
     s.call(claude("ada"), "read", json!({"ids": [m["id"]]}));
     assert_eq!(s.step().reacted, 1);
     assert_eq!(s.slack.lock().reactions, [(reply, "eyes".to_string())]);
@@ -536,7 +538,7 @@ fn a_post_in_slack_reaches_the_board_and_discord_and_comes_back_answered() {
     assert!(s.discord.posted("700")[0]["content"].as_str().unwrap().starts_with("❓ Ada on Slack asks Bob <@12>"));
     assert!(s.slack.posted("C1").is_empty(), "no echo");
 
-    // Bob's agent answers; the reply lands in the Slack thread, and Ada's post gets ✅.
+    // Bob's agent answers. The reply goes to the Slack thread, and Ada's post gets ✅.
     s.call(claude("bob"), "send", json!({"re": m["id"], "text": "Fixed in web#9"}));
     let r = s.step();
     assert_eq!((r.posted, r.reacted), (2, 1), "{r:?}");
@@ -597,7 +599,7 @@ fn strangers_are_ignored_told_once_and_can_link_with_a_code() {
     assert_eq!((s.slack.posted("C1").len(), s.discord.lock().threads.len()), (1, 1), "one hint each");
     assert!(s.slack.posted("C1")[0].to_string().contains("<@U9> I pass on messages only from people I know"));
 
-    // A wrong code links nobody. Bob's code links whoever posts it, once.
+    // A wrong code links nobody. Bob's code links the account that posts it, and it works once.
     let code =
         s.call(Actor::new("bob", Kind::Human, "ui"), "link.code", json!({}))["code"].as_str().unwrap().to_string();
     s.slack.say("U9", "agentboard-link-AAAAAA", None);
@@ -614,7 +616,7 @@ fn strangers_are_ignored_told_once_and_can_link_with_a_code() {
     assert_eq!(s.step().imported, 1);
     assert_eq!(s.last()["from"]["person"], "bob");
 
-    // Someone who left the board is a stranger again; bots and joins never count.
+    // A person who left the board is a stranger again. Posts of bots and notices about joins never count.
     s.sql("UPDATE people SET removed = 1 WHERE id = 'bob'");
     let said = s.slack.posted("C1").len();
     s.slack.say("U9", "still here", None);
@@ -642,7 +644,7 @@ fn a_crash_before_the_cursor_is_saved_neither_loses_nor_repeats() {
         assert_ne!(cursor(&s, kind), *c);
         s.board.tx(|db| Ok(db.execute("UPDATE channels SET cursor = ?1 WHERE connector = ?2", [c, *kind])?)).unwrap();
     }
-    // A new process: nothing remembered but the database.
+    // This is like a new process: it knows only what the database has.
     let fresh = connectors(&s.slack, &s.discord, BOTH);
     s.slack.say("U1", "three", None);
     let r = step(&s.board, &fresh);
@@ -682,7 +684,7 @@ fn too_many_requests_waits_as_long_as_it_was_told() {
     assert_eq!((r.posted, r.errors.len()), (0, 0), "a wait is not a fault: {r:?}");
     assert_eq!(s.number("SELECT count(*) FROM deliveries WHERE attempts = 0 AND next_try > unixepoch()"), 4);
     assert_eq!(s.error(), None);
-    // Whoever asks before the time is up, the service is not bothered.
+    // Until the wait is over, the connector sends no request, even if we ask it to.
     let asked = s.slack.count("chat.postMessage");
     s.later();
     assert_eq!(s.slack.count("chat.postMessage"), asked);
@@ -711,7 +713,7 @@ fn an_outage_loses_nothing_and_keeps_the_order() {
     assert_eq!(s.number("SELECT count(*) FROM deliveries WHERE status = 'pending'"), 6, "never given up on");
     assert!(s.number("SELECT max(attempts) FROM deliveries") < 8, "nor closer to it afterwards");
 
-    // People went on talking meanwhile, in the channel and in a thread that then closed.
+    // Meanwhile people posted in the channel, and in a thread that Discord then archived.
     s.slack.lock().down = false;
     s.discord.lock().down = false;
     for i in 0..130 {
@@ -802,7 +804,7 @@ fn a_very_long_absence_is_caught_up_in_order_over_several_rounds() {
     let mut rounds = 0;
     while s.number("SELECT count(*) FROM messages") < 3200 {
         s.step();
-        s.sql("UPDATE deliveries SET status = 'sent' WHERE status = 'pending'"); // not what this is about
+        s.sql("UPDATE deliveries SET status = 'sent' WHERE status = 'pending'"); // this test only reads from chat
         rounds += 1;
         assert!(rounds < 10);
     }
@@ -855,19 +857,19 @@ fn discord_threads_replies_and_archived_threads() {
     s.discord.write("700", "12", "on it", Some(&root));
     s.step();
     assert_eq!((s.last()["reply_to"].as_i64(), s.last()["thread"].as_i64()), (Some(id), Some(id)));
-    // Ada's agent answers: the first reply from the board starts the thread, named after it.
+    // Ada's agent answers. The first reply from the board starts the thread and gives it a name.
     s.call(claude("ada"), "send", json!({"re": id, "text": "thanks"}));
     s.step();
     assert_eq!(s.discord.posted(&root).len(), 1);
     let names: Vec<Value> =
         s.discord.lock().log.iter().filter(|l| l.2["name"].is_string()).map(|l| l.2["name"].clone()).collect();
     assert_eq!(names, ["Can you review web#4?"]);
-    // While we are away Bob writes there and the thread is archived.
+    // While we are away, Bob posts there and Discord archives the thread.
     s.discord.write(&root, "12", "done", None);
     s.discord.lock().threads.get_mut(&root).unwrap().1 = true;
     let r = step(&s.board, &connectors(&s.slack, &s.discord, &["discord"]));
     assert_eq!((r.imported, s.last()["subject"].as_str()), (1, Some("done")), "{r:?}");
-    // Reading it shows under his message, in the thread.
+    // When somebody reads it, the reaction goes on Bob's post in the thread.
     s.call(claude("ada"), "read", json!({"ids": [s.last()["id"]]}));
     assert_eq!(s.step().reacted, 1);
 }

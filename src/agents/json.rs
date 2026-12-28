@@ -1,21 +1,25 @@
-//! Change one part of a JSON file and leave every other byte as it was: people keep these
-//! files in their dotfiles, and a reformatted file is a noisy diff.
+//! Changes one part of a JSON file and leaves every other byte as it was. Many people have these files in a git
+//! repo, where a new format of the whole file would hide the real change.
+//!
+//! `serde_json` can't do that, because it loses the white space. So [`Scan`] finds the position of each part in
+//! the text, and [`Doc`] changes the text there.
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-/// A JSON text that has been checked to parse.
+/// The text of a JSON file. It is always a valid JSON object.
 pub struct Doc {
     text: String,
 }
 
+/// Where a value is in the text. An object or an array also has `parts`.
 #[derive(Debug, Clone)]
 struct Span {
     start: usize,
     end: usize,
     parts: Vec<Part>,
 }
-/// An object's member or an array's item.
+/// A member of an object, or an item of an array.
 #[derive(Debug, Clone)]
 struct Part {
     key: Option<String>,
@@ -23,7 +27,7 @@ struct Part {
     value: Span,
 }
 
-/// One step into a document.
+/// One step of a path into a document.
 #[derive(Debug, Clone, Copy)]
 pub enum At<'a> {
     Key(&'a str),
@@ -32,7 +36,7 @@ pub enum At<'a> {
 
 impl Doc {
     pub fn parse(text: &str) -> Result<Doc> {
-        // Editors on Windows may put a byte order mark in front; an empty file is no settings.
+        // Some editors on Windows put a byte order mark at the start. An empty file means no settings.
         let text = if text.trim_start_matches('\u{feff}').trim().is_empty() { "{}\n" } else { text };
         let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
         if !v.is_object() {
@@ -49,11 +53,12 @@ impl Doc {
         serde_json::from_str(self.text.trim_start_matches('\u{feff}')).unwrap_or(Value::Null)
     }
 
+    /// Where the value at `path` is.
     fn find(&self, path: &[At]) -> Option<Span> {
         let mut at = Scan { s: self.text.as_bytes(), i: 0 }.root();
         for step in path {
             at = match step {
-                // The last one counts when a key is there twice, as for every JSON parser.
+                // If a key is there twice, the last one counts, as in most JSON parsers.
                 At::Key(k) => at.parts.iter().rfind(|p| p.key.as_deref() == Some(k))?.value.clone(),
                 At::Item(n) => at.parts.get(*n).filter(|p| p.key.is_none())?.value.clone(),
             };
@@ -61,7 +66,7 @@ impl Doc {
         Some(at)
     }
 
-    /// Put `value` in place of what is at `path`.
+    /// Replace the value at `path`.
     pub fn replace(&mut self, path: &[At], value: &Value) {
         let Some(span) = self.find(path) else { return };
         let one_line =
@@ -70,7 +75,7 @@ impl Doc {
         self.text.replace_range(span.start..span.end, &new);
     }
 
-    /// Set a member of the object at `path`, at its end when it is new.
+    /// Set a member of the object at `path`. A new member goes at the end.
     pub fn set(&mut self, path: &[At], key: &str, value: &Value) {
         let mut member = path.to_vec();
         member.push(At::Key(key));
@@ -82,6 +87,7 @@ impl Doc {
         self.add(path, None, value);
     }
 
+    /// Add a part at the end of the object or array at `path`, in the style of the parts around it.
     fn add(&mut self, path: &[At], key: Option<&str>, value: &Value) {
         let Some(span) = self.find(path) else { return };
         let inside = &self.text[span.start..span.end];
@@ -100,7 +106,7 @@ impl Doc {
             self.text.replace_range(span.start + 1..span.end - 1, &new);
             return;
         };
-        // The same white space as in front of the last part keeps the file's own style.
+        // Put the same white space before the new part as before the last one.
         let before = &self.text[..last.start];
         let gap = &before[before.trim_end().len()..];
         let new = match gap.rfind('\n') {
@@ -113,7 +119,7 @@ impl Doc {
         self.text.insert_str(last.value.end, &new);
     }
 
-    /// Take out what is at `path`, with its comma.
+    /// Remove the value at `path` and its comma.
     pub fn remove(&mut self, path: &[At]) {
         let Some((step, parent)) = path.split_last() else { return };
         let Some(span) = self.find(parent) else { return };
@@ -134,13 +140,13 @@ impl Doc {
         if self.text.contains("\r\n") { "\r\n" } else { "\n" }
     }
 
-    /// The white space at the start of the line `at` is on.
+    /// The white space at the start of the line that contains the position `at`.
     fn line_indent(&self, at: usize) -> String {
         let line = &self.text[self.text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect()
     }
 
-    /// One level of indentation: what the first indented line has.
+    /// One level of indentation. The first indented line of the file shows it.
     fn unit(&self) -> String {
         self.text
             .lines()
@@ -150,7 +156,7 @@ impl Doc {
             .unwrap_or_else(|| "  ".into())
     }
 
-    /// `value` as text: on one line, or indented to go on a line that starts with `indent`.
+    /// `value` as text. With `indent`, this uses several lines, and each new line starts with `indent`.
     fn render(&self, value: &Value, indent: Option<String>) -> String {
         let Some(indent) = indent else { return value.to_string() };
         let unit = self.unit();
@@ -164,7 +170,7 @@ impl Doc {
     }
 }
 
-/// Finds where things are in a text that is known to be valid JSON.
+/// Reads a text that is valid JSON and finds the position of each value.
 struct Scan<'a> {
     s: &'a [u8],
     i: usize,

@@ -1,8 +1,10 @@
-// Agent Board for opencode: tells the board about this session and brings its messages in.
-// Written by `agentboard setup opencode` (https://github.com/petroud/agentboard), which replaces it
-// on every update. Take it out with `agentboard setup opencode --undo`.
+// Agent Board for opencode. This plugin tells the board about each session and brings the messages of the
+// board to it.
 //
-// One file for both plugin interfaces: `setup` is for opencode 2, `server` for opencode 1.
+// `agentboard setup opencode` wrote this file (https://github.com/petroud/agentboard) and replaces it on every
+// update. To remove it, run `agentboard setup opencode --undo`.
+//
+// The file works with both plugin interfaces: `setup` is for opencode 2 and `server` is for opencode 1.
 
 import { spawn } from "node:child_process";
 import { delimiter, dirname } from "node:path";
@@ -11,9 +13,9 @@ const AGENTBOARD = "agentboard";
 
 const BRIEFING = "[Agent Board briefing: about the shared work board. Not typed by your user.]\n";
 const MESSAGE = "[From the Agent Board. Not typed by your user.]\n";
-/** After a tool call, look for messages at most this often. */
+/** After a tool call, look for messages at most this often, in milliseconds. */
 const TOOL_EVERY = 2_000;
-/** A turn has to be over for this long before its session waits for messages. */
+/** How many milliseconds after the end of a turn the session starts to wait for messages. */
 const SETTLE = 500;
 
 const running = new Set();
@@ -21,7 +23,7 @@ process.on("exit", () => {
   for (const child of running) child.kill();
 });
 
-/** Runs `agentboard hook opencode`. `done` is the text it has for the session; it never fails. */
+/** Runs `agentboard hook opencode`. `done` gives its text for the session. After an error, the text is empty. */
 function run(call, { wait = false } = {}) {
   const args = wait ? ["hook", "opencode", "wait"] : ["hook", "opencode"];
   const child = spawn(AGENTBOARD, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
@@ -51,14 +53,15 @@ function run(call, { wait = false } = {}) {
 }
 
 /**
- * What both interfaces share. At most one process per session runs at any time.
- *   isSubagent(id), history(id): about a session
- *   wake(id, text): start a turn in an idle session
+ * The part that both interfaces use. It runs at most one process per session at a time.
+ *
+ * `isSubagent(id)` and `history(id)` tell about a session. `wake(id, text)` starts a turn in an idle session.
  */
 function board({ cwd, isSubagent, history, wake }) {
   const sessions = new Map();
   let closed = false;
 
+  // `kept` is text that the session must still get. `lastTool` is when we last looked after a tool call.
   const of = (id) => {
     if (!sessions.has(id)) sessions.set(id, { queue: Promise.resolve(), kept: "", lastTool: 0 });
     return sessions.get(id);
@@ -66,7 +69,7 @@ function board({ cwd, isSubagent, history, wake }) {
   const queued = (s, job) => (s.queue = s.queue.then(() => (closed ? "" : job())).catch(() => ""));
   const ask = (id, event, more) => run({ event, session: id, cwd, ...more }).done;
 
-  /** Ends the waiter. What it had just picked up is kept for the next chance to say it. */
+  /** Stops the waiter. If it already has a message, that message is kept for the next answer. */
   const stop = async (s) => {
     clearTimeout(s.timer);
     const waiter = s.waiter;
@@ -76,6 +79,7 @@ function board({ cwd, isSubagent, history, wake }) {
     s.kept += await waiter.done;
   };
 
+  /** Starts a process that waits for a message, and wakes the session when one comes. */
   const wait = (id, s) =>
     queued(s, () => {
       if (s.waiter) return;
@@ -95,7 +99,7 @@ function board({ cwd, isSubagent, history, wake }) {
     });
 
   return {
-    /** The session is at work (`event`: prompt or tool). Resolves to what to tell it. */
+    /** The session is at work. `event` is `prompt` or `tool`. Resolves to the text for the session. */
     async active(id, event) {
       const s = of(id);
       if (event === "tool") {
@@ -104,7 +108,7 @@ function board({ cwd, isSubagent, history, wake }) {
       }
       return queued(s, async () => {
         s.subagent ??= Boolean(await isSubagent(id).catch(() => false));
-        // A subagent would take messages away from the session a person sees.
+        // Ignore subagents. A message that a subagent reads would not reach the session that the person sees.
         if (s.subagent) return "";
         await stop(s);
         let out = "";
@@ -121,7 +125,7 @@ function board({ cwd, isSubagent, history, wake }) {
         return out;
       });
     },
-    /** Something else set the session to work. */
+    /** The session started to work for another reason, so stop its waiter. */
     busy(id) {
       const s = sessions.get(id);
       if (s?.timer || s?.waiter) queued(s, () => stop(s));
@@ -137,7 +141,7 @@ function board({ cwd, isSubagent, history, wake }) {
       }, SETTLE);
       s.timer.unref?.();
     },
-    /** Its context was summarized, and the briefing with it. */
+    /** opencode summarized the context of the session. The briefing is gone, so send it again. */
     compacted(id) {
       const s = sessions.get(id);
       if (s) Object.assign(s, { started: false, reset: true });
@@ -162,7 +166,7 @@ function board({ cwd, isSubagent, history, wake }) {
   };
 }
 
-/** So that `agentboard` works in the session's shell. */
+/** Adds the folder of `agentboard` to the PATH of the session's shell. */
 function addToPath(env, base) {
   const dir = dirname(AGENTBOARD);
   if (dir === ".") return;
@@ -171,7 +175,7 @@ function addToPath(env, base) {
   if (!path.split(delimiter).includes(dir)) env[key] = path ? path + delimiter + dir : dir;
 }
 
-/** opencode 2 */
+/** The plugin for opencode 2. */
 async function setup(ctx) {
   const { session } = ctx;
   const agentboard = board({
@@ -209,9 +213,9 @@ async function setup(ctx) {
   };
 }
 
-/** opencode 1 */
+/** The plugin for opencode 1. */
 async function server({ client, directory }) {
-  /** The agent and model of a session's last prompt: a wake-up must not switch them. */
+  /** Session → the agent and model of its last prompt. When we wake a session, it must keep both. */
   const last = new Map();
   const failed = new Set();
   const agentboard = board({
@@ -229,10 +233,10 @@ async function server({ client, directory }) {
       const { agent, model } = output.message;
       last.set(input.sessionID, { agent, model: model && { providerID: model.providerID, modelID: model.modelID } });
       failed.delete(input.sessionID);
-      if (output.parts.some((p) => p.text?.startsWith(MESSAGE))) return; // our own wake-up
+      if (output.parts.some((p) => p.text?.startsWith(MESSAGE))) return; // this is our own message, which woke the session
       const text = await agentboard.active(input.sessionID, "prompt");
       const end = output.parts.at(-1);
-      // Parts are sorted by id, so this one goes after the last.
+      // opencode sorts the parts by id, so this id puts our part after the last one.
       if (text && end)
         output.parts.push({ id: `${end.id}0`, sessionID: input.sessionID, messageID: end.messageID, type: "text", text, synthetic: true });
     },

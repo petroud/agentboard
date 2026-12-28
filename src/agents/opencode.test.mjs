@@ -1,5 +1,5 @@
-// The opencode plugin with a stand-in for `agentboard` and for both plugin interfaces.
-// Run by `cargo test`, or: node --test src/agents/opencode.test.mjs
+// Tests of the opencode plugin, with fakes of `agentboard` and of both plugin interfaces. `cargo test` runs
+// them, and so does: node --test src/agents/opencode.test.mjs
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,8 +11,8 @@ const windows = process.platform === "win32";
 const dir = mkdtempSync(join(tmpdir(), "agentboard plugin "));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-// The stand-in logs each call, notes when two run for one session, and answers with what is
-// in say-<event>. As a waiter it stays until there is something in say-idle.
+// The fake `agentboard` logs each call, and also notes if two run for one session at a time. Its answer is the
+// content of the file say-<event>. As a waiter, it runs until say-idle has some content.
 const fake = join(dir, "fake agentboard.mjs");
 writeFileSync(
   fake,
@@ -65,7 +65,7 @@ beforeEach(() => {
 });
 const alone = () => assert.ok(!existsSync(join(dir, "overlap")), "one process per session");
 
-/** opencode 2, as far as the plugin uses it. */
+/** A fake opencode 2, with only the parts that the plugin uses. */
 async function v2({ sessions = {} } = {}) {
   const hooks = {};
   const hook = (domain) => async (name, f) => ((hooks[`${domain}.${name}`] = f), { dispose: async () => {} });
@@ -124,7 +124,7 @@ test("2: briefing, news, waiting and waking", { skip: windows }, async () => {
   assert.match(o.said[2].text, /^\[From the Agent Board/);
   assert.notEqual(o.said[2].resume, false, "this one has to wake the session");
 
-  // The turn that message started ends too, and the session waits again.
+  // The turn that this message started also ends, and the session waits again.
   o.emit("session.execution.started", "ses_1");
   o.emit("session.execution.succeeded", "ses_1");
   await until(() => events().filter((e) => e === "wait").length === 2);
@@ -143,7 +143,7 @@ test("2: what a waiter had just picked up is not lost", { skip: windows }, async
   await until(() => alive("ses_1"));
   say("idle", "late");
   await o.prompt("ses_1");
-  // Either it woke the session, or the prompt brought it along (or it is still on the board).
+  // The message woke the session, or it came with the prompt, or it is still on the board.
   await sleep(100);
   const got = o.said.filter((s) => s.text.includes("late")).length;
   assert.ok(got === 1 || (got === 0 && existsSync(join(dir, "say-idle"))));
@@ -205,7 +205,7 @@ test("2: agentboard works in the session's shell", async () => {
   await o.close();
 });
 
-/** opencode 1. */
+/** A fake opencode 1. */
 async function v1({ sessions = {} } = {}) {
   const sent = [];
   const history = [];

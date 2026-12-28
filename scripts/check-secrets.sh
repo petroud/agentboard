@@ -1,5 +1,6 @@
 #!/bin/sh
-# Fails when a file holds something that looks like a real token. Prints where, never the token.
+# Fails if a file contains something that looks like a real token. It prints the file and the line number,
+# and never the token.
 set -eu
 cd "$(dirname "$0")/.."
 

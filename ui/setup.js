@@ -1,14 +1,15 @@
-// Projects and repos, people and invites, agent keys, and chat channels.
+// The setup view, with four sections: projects and repos, people and invites, agents and keys, and chat.
 import { h, op, act, toast, confirmBox, field, select, copyBlock, empty, avatar, who, mark, icon, time, when, safeUrl, drafts, modal, menu } from './lib.js';
 
 const SECTIONS = [['projects', 'Projects & repos'], ['people', 'People & invites'], ['agents', 'Agents & keys'], ['chat', 'Slack & Discord']];
 const AGENT_TABS = [['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity'], ['opencode', 'opencode'], ['cloud', 'Cloud agent (MCP)']];
 
 let agentTab = 'claude';
-let issued = null;   // {token, tab}: shown once, forgotten on leaving
-let invited = null;  // the invite just created
-let linking = null;  // {code, expires}
-const chatProject = {};
+// Secrets that the board shows only once. `leave` forgets them.
+let issued = null;   // a new key: {token, kind, id}
+let invited = null;  // a new invite
+let linking = null;  // a new code that links a chat account: {kind, code, expires}
+const chatProject = {}; // chat service → the project that the person chose in the form
 
 export async function load(app) {
   const owner = app.me.person.role === 'owner';
@@ -37,7 +38,7 @@ export function render(data, app) {
     h('div.section', { 'data-key': section }, body));
 }
 
-/** Submit a form as one operation, then reload. */
+/** Makes the handler for a form: it runs one operation and then loads the data again. */
 const submit = (app, name, args, done, after) => async e => {
   e.preventDefault();
   const form = e.target;
@@ -50,6 +51,7 @@ const submit = (app, name, args, done, after) => async e => {
     app.refresh();
   }
 };
+/** A button that asks the person to confirm and then runs an operation. */
 const remover = (app, label, cfg, name, args, extra = {}) => h('button.link.dangerlink', {
   type: 'button', ...extra,
   onclick: async e => {
@@ -160,7 +162,10 @@ function rename(app, p) {
 // ---- agents ----
 const mcpJson = (url, key) => JSON.stringify({ mcpServers: { agentboard: { type: 'http', url: `${url}/mcp`, headers: { Authorization: `Bearer ${key}` } } } }, null, 2);
 
-/** What to run or paste for each kind of agent. `key` is null until one is created. */
+/**
+ * What to run or paste for each agent, with a tab per agent. `key` is null until the person creates one. The page
+ * for new people in auth.js uses this too.
+ */
 export function agentSetup(board, key, initial = agentTab, onTab = null) {
   const box = h('div.agentsetup');
   const draw = tab => {

@@ -1,4 +1,6 @@
 //! People, credentials and invites.
+//!
+//! The board shows a key or an invite code only once, when somebody creates it. It stores only the hash.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -11,7 +13,7 @@ use super::{
 
 const DAY: i64 = 86400;
 
-/// What a new person gets: themselves, a key for the web UI and one for their agents.
+/// The keys that a person gets when they join: one to sign in with, and one for their agents.
 pub struct Joined {
     pub person: Value,
     pub human_token: String,
@@ -19,7 +21,7 @@ pub struct Joined {
 }
 
 impl Board {
-    /// The first person on a new board owns it. Does nothing when the board has people.
+    /// Make a person the owner of a new board. If the board already has people, this does nothing.
     pub fn found(&self, handle: &str, name: &str) -> anyhow::Result<bool> {
         let id = text::handle(handle)?;
         let name = text::line(name, 60);
@@ -37,7 +39,8 @@ impl Board {
         })
     }
 
-    /// A new hub has nobody who could invite: an owner's invite for whoever set it up.
+    /// A new hub has nobody who can invite others. So the server prints an invite for an owner when it
+    /// starts. An invite that an earlier start printed stops working.
     pub fn first_invite(&self) -> anyhow::Result<Option<String>> {
         self.tx(|c| {
             let any: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM people)", [], |r| r.get(0))?;
@@ -51,13 +54,14 @@ impl Board {
         })
     }
 
-    /// The person and kind a key stands for, or `None`.
+    /// The person that a key belongs to, and if it is for the person or for their agents. `None` if the key
+    /// is not valid.
     pub fn authenticate(&self, key: &str) -> Option<Actor> {
         if key.starts_with(KEY) { self.token(key) } else { None }
     }
 
-    /// The same for a browser's cookie, which is good for nothing else: other programs on the
-    /// computer can get to see it.
+    /// The same for a browser's cookie. A cookie does not work as a key, because other programs on the
+    /// computer can see it. A key does not work as a cookie either.
     pub fn authenticate_browser(&self, cookie: &str) -> Option<Actor> {
         if cookie.starts_with(BROWSER) { self.token(cookie) } else { None }
     }
@@ -85,16 +89,18 @@ impl Board {
         .flatten()
     }
 
-    /// What a browser keeps as its cookie.
+    /// Make the token that a browser keeps in its cookie.
     pub fn issue_browser_token(&self, person: &str, days: i64) -> anyhow::Result<String> {
         self.tx(|c| Ok(issue(c, BROWSER, person, Kind::Human, "browser", days)?.1))
     }
 
+    /// Sign a browser out. Its token stops working.
     pub fn revoke_token(&self, token: &str) {
         let hash = sha256(token);
         self.tx(|c| Ok(c.execute("UPDATE credentials SET revoked = 1 WHERE hash = ?1", [hash])?)).ok();
     }
 
+    /// What the join page shows before a person joins. `None` if the invite no longer works.
     pub fn invite_info(&self, code: &str) -> Option<Value> {
         self.read(|c| {
             Ok(open_invite(c, code)?.map(|i| {
@@ -106,6 +112,8 @@ impl Board {
         .flatten()
     }
 
+    /// Use an invite. This creates a person and their first two keys. Nobody can use a handle again, even
+    /// after its owner left the board, because old messages and claims contain it.
     pub fn join(&self, code: &str, handle: &str, name: &str) -> OpResult<Joined> {
         let id = text::handle(handle)?;
         let name = text::line(name, 60);
@@ -136,13 +144,15 @@ impl Board {
     }
 }
 
+/// Handles and names that look like the board itself or like a whole group.
 const RESERVED: &[&str] = &["agentboard", "system", "all", "everyone", "here", "channel", "agents", "people", "you"];
 
-/// Names are how people recognise each other in chat and in the web UI: no two alike, and
-/// none like the board's own.
+/// Refuse a name that looks like the name of another person or of the board. In chat and in the web UI,
+/// people recognise each other by name.
 fn own_name(c: &Connection, id: &str, name: &str) -> OpResult<()> {
     text::no_secrets(name)?;
-    // "@Ada." reads like "Ada". A name without any letter is compared as it is.
+    // "@Ada." looks like "Ada", so compare only the letters and digits. If a name has none, compare it as it
+    // is.
     let bare = |s: &str| {
         let letters: String = s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
         if letters.is_empty() { s.to_string() } else { letters }
@@ -162,16 +172,21 @@ fn own_name(c: &Connection, id: &str, name: &str) -> OpResult<()> {
     Ok(())
 }
 
+/// [`Board::meta`] for code that is already inside a transaction.
 pub fn meta(c: &Connection, key: &str) -> Option<String> {
     c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
 }
 
 // --- Credentials ------------------------------------------------------------------------
 
-/// How keys start, and how what a browser gets starts.
+/// How a key starts.
 const KEY: &str = "agentboard_";
+/// How a browser's cookie starts. This is different from a key, so that nobody can use one in place of the
+/// other.
 const BROWSER: &str = "agentboard-web_";
 
+/// Make a token and store its hash. Returns the id of the row and the token. The board can't show the token
+/// again later.
 fn issue(c: &Connection, start: &str, person: &str, kind: Kind, label: &str, days: i64) -> OpResult<(i64, String)> {
     let token = format!("{start}{}", random_token(32));
     c.execute(
@@ -190,12 +205,14 @@ fn credential(r: &Row) -> rusqlite::Result<Value> {
     )
 }
 
+/// An owner sees the keys of all people. Everybody else sees only their own.
 pub fn credentials(c: &Connection, a: &Actor, role: &str) -> OpResult {
     let mut q = c.prepare("SELECT * FROM credentials WHERE revoked = 0 AND (?1 OR person = ?2) ORDER BY person, id")?;
     let list: Vec<Value> = q.query_map(params![role == "owner", a.person], credential)?.collect::<Result<_, _>>()?;
     Ok(list.into())
 }
 
+/// Make a new key for the caller. Nobody can make a key for another person.
 pub fn credential_issue(c: &Connection, a: &Actor, p: &Value) -> OpResult {
     let kind = match need(p, "kind")? {
         "agent" => Kind::Agent,
@@ -224,6 +241,7 @@ pub fn credential_revoke(c: &Connection, a: &Actor, role: &str, id: i64) -> OpRe
 
 // --- Invites ----------------------------------------------------------------------------
 
+/// An invite that still works.
 struct Invite {
     id: i64,
     role: String,
@@ -254,6 +272,7 @@ pub fn invites(c: &Connection) -> OpResult {
     Ok(list.into())
 }
 
+/// `role` is the caller's own role. `url` is the hub's address, for the link.
 pub fn invite_create(c: &Connection, a: &Actor, role: &str, p: &Value, url: Option<&str>) -> OpResult {
     let wanted = match str_of(p, "role") {
         "" | "member" => "member",
@@ -274,8 +293,9 @@ pub fn invite_create(c: &Connection, a: &Actor, role: &str, p: &Value, url: Opti
     changed(c, a, "invite.changed", None, "made an invite")?;
     let base = url.unwrap_or("").trim_end_matches('/');
     let invite = c.query_row("SELECT * FROM invites WHERE id = ?1", [id], invite)?;
-    // The code sits after '#', which browsers don't send, so it stays out of access logs. The
-    // command asks for it: other users of a machine can see a command's arguments.
+    // Browsers don't send the part after '#', so the code never gets into an access log. The command does not
+    // contain the code either. It asks for the code, because other users of a machine can see the arguments
+    // of a command.
     Ok(json!({"invite": invite, "url": format!("{base}/join#{code}"),
         "command": format!("npx @petroud/agentboard join {base}"), "code": code}))
 }
@@ -294,6 +314,8 @@ fn owners(c: &Connection) -> OpResult<i64> {
     Ok(c.query_row("SELECT count(*) FROM people WHERE role = 'owner' AND removed = 0", [], |r| r.get(0))?)
 }
 
+/// Change a name or a role. `role` is the caller's own role. If a person stops being an owner, the invites
+/// for new owners that they made stop working.
 pub fn person_save(c: &Connection, a: &Actor, role: &str, p: &Value) -> OpResult {
     let id = text::handle(need(p, "id")?)?;
     let now_role: Option<String> =
@@ -329,6 +351,8 @@ pub fn person_save(c: &Connection, a: &Actor, role: &str, p: &Value) -> OpResult
     Ok(view::person(c, &id)?.unwrap_or(Value::Null))
 }
 
+/// Remove everything that lets a person in: keys, invites, chat links and running sessions. Their row stays,
+/// so that nobody else can take the handle. Their messages and claims stay too.
 pub fn person_remove(c: &Connection, a: &Actor, id: &str) -> OpResult {
     let id = text::handle(id)?;
     let role: Option<String> =

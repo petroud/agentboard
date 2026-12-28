@@ -1,31 +1,33 @@
-// Conversations: the thread list, messages, receipts, chat mirrors and composers.
+// The talk view: the list of conversations, their messages, and the forms to write one. A message also shows who
+// read it and if its copies reached Slack and Discord. The board view uses many parts of this file too.
 import { $, h, op, icon, mark, markdown, avatar, nameOf, who, agentName, time, when, act, toast, modal, field, select, drafts, empty, fail, twoPane, stick } from './lib.js';
 
 export const TYPES = { ask: 'Question', request: 'Request', fyi: 'Note', alert: 'Urgent' };
 const CHAT = { __proto__: null, slack: 'Slack', discord: 'Discord' };
 const FILTERS = [['all', 'All'], ['waiting', 'Waiting'], ['tasks', 'Tasks'], ['talk', 'Talk']];
 let filter = 'all';
-let picked = null; // the conversation opened for you, until you leave
+let picked = null; // the conversation that we opened because the person did not choose one
 const PAGE = 40;
-let pages = 1;
+let pages = 1; // how many pages of the list to load
 
-/** For placeholders and announcements; on the page an agent is its mark. */
+/** The sender as plain text, for placeholders and screen readers. Elsewhere the page shows an agent by its logo. */
 export const senderName = from => (from.kind === 'system' ? 'The board' : from.kind === 'agent' ? `${from.name}’s ${agentName(from.agent)}` : from.name);
 const agentOf = from => (from.kind === 'agent' ? from.agent || 'mcp' : null);
 export const face = from => avatar(from.person, from.name, agentOf(from));
 export const sender = from => (from.kind === 'system' ? h('strong', 'The board') : nameOf(from.name, agentOf(from)));
 const personName = (app, id) => app.status.people.find(p => p.id === id)?.name || id;
-/** Who it is for, when that is not simply everyone. */
+/** Who the message is for. Null if it is for everyone. */
 const audience = (app, m) => {
   const self = m.from.kind === 'human' && m.to === m.from.person;
   const to = m.to && !self ? (m.to === app.me.person.id ? 'you' : personName(app, m.to)) : null;
   if (m.for === 'agents') return to ? `to ${to === 'you' ? 'your' : `${to}’s`} agents` : 'to agents';
   return to && m.type !== 'reply' ? `to ${to}` : null;
 };
-/** What a message still needs, if anything. */
+/** A tag that shows if a message is urgent, answered or still waiting. */
 export const state = m => (m.type === 'alert' ? h('span.tag.alert', 'Urgent') : m.answer ? h('span.tag', icon('check'), 'Answered') : m.open ? h('span.tag.waiting', 'Waiting') : null);
 export const taskTag = c => h('a.tag', { href: `#/c/${c.id}` }, c.key);
 
+/** Who read a message. The sender and the person at this page don't count. */
 function receipts(app, m) {
   const me = app.me.person.id;
   const seen = (m.reads || []).filter(r => !(r.person === m.from.person && r.kind === m.from.kind) && !(r.person === me && r.kind === 'human'))
@@ -34,6 +36,7 @@ function receipts(app, m) {
   return h('span.seen', { title: seen.map(r => `${personName(app, r.person)}${r.kind === 'agent' ? `’s ${agentName(r.agent)}` : ''} ${when(r.ts)}`).join(', ') },
     icon('check'), 'Seen by ', seen.map((r, i) => [i ? ', ' : null, who(personName(app, r.person), r.kind === 'agent' ? r.agent || 'mcp' : null)]));
 }
+/** The copies of a message in Slack and Discord. */
 function mirrors(m) {
   return (m.sync || []).map(s => {
     const name = `${CHAT[s.connector] || s.connector} ${s.channel}`;
@@ -58,6 +61,7 @@ async function send(app, args, form, key) {
 export const submitKeys = e => {
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.target.form.requestSubmit(); }
 };
+/** A form for one message. `args` goes to the `send` operation, and `key` is the name of the draft. */
 export function replyForm(app, key, args, placeholder = 'Write a reply', rows = 1) {
   return h('form.reply', {
     'data-key': key,
@@ -71,6 +75,7 @@ export function replyForm(app, key, args, placeholder = 'Write a reply', rows = 
     h('textarea', { name: 'text', rows, draft: key, placeholder, 'aria-label': placeholder, onkeydown: submitKeys, required: true }),
     h('button.btn.primary', { type: 'submit', title: 'Ctrl or Cmd + Enter' }, icon('send'), h('span', 'Send'))));
 }
+/** The options of a question as buttons. */
 export function options(app, m) {
   return h('div.options', { role: 'group', 'aria-label': 'Answers' }, m.options.map(o =>
     h('button.btn.option', { type: 'button', onclick: async e => {
@@ -78,7 +83,7 @@ export function options(app, m) {
     } }, o)));
 }
 
-/** What happened to the task itself, as a line between the messages. */
+/** A change of the task, such as "finished", as a line between the messages. */
 function happened(app, m, headed) {
   const started = m.type === 'task';
   const text = m.body && m.body !== m.subject ? `${m.subject}\n\n${m.body}` : m.subject;
@@ -91,7 +96,7 @@ function happened(app, m, headed) {
 function messageItem(app, m, { mine, cont, last, headed }) {
   const mineOwn = m.from.person === app.me.person.id && m.from.kind === 'human';
   const both = m.body && m.body !== m.subject;
-  const heading = both && !headed ? m.subject : null; // the header above has said it already
+  const heading = both && !headed ? m.subject : null; // the header above shows the subject
   return h(`li.msg${mine ? '.mine' : ''}${cont ? '.cont' : ''}${m.from.kind === 'human' ? '.from-person' : '.from-agent'}`, { 'data-key': `m${m.id}`, id: `m${m.id}` },
     face(m.from),
     h('div.msg-main',
@@ -104,8 +109,8 @@ function messageItem(app, m, { mine, cont, last, headed }) {
       h('footer.msg-foot', last || m.open || (mine && !(m.reads || []).length) ? receipts(app, m) : null, mirrors(m))));
 }
 /**
- * One exchange. Your side is on the right: you and your agents. When only you and your own
- * agents talk, the agents take the left.
+ * The messages of a conversation. You and your agents are on the right, and all others are on the left. If nobody
+ * else takes part, your agents are on the left. Messages of one sender within 10 minutes share a header.
  */
 export function conversation(app, messages, { headed = false } = {}) {
   const me = app.me.person.id;
@@ -120,8 +125,8 @@ export function conversation(app, messages, { headed = false } = {}) {
   }));
 }
 
-// Read receipts: only what a person can actually see, only while the tab is visible.
-const marked = new Set();
+const marked = new Set(); // messages that we already reported as read
+/** Tells the board which messages the person read. Messages in a hidden tab don't count. */
 export function markRead(app, messages) {
   if (document.hidden) return;
   const me = app.me.person.id;
@@ -133,6 +138,7 @@ export function markRead(app, messages) {
   op('read', { ids }).catch(e => { ids.forEach(id => marked.delete(id)); fail(e); });
 }
 
+/** The dialog for a new message. */
 export function newMessage(app) {
   if ($('dialog[open]')) return;
   const me = app.me.person.id;
@@ -168,6 +174,7 @@ export function newMessage(app) {
   h('div.actions', h('span.meta', 'Ctrl or Cmd + Enter sends'), h('button.btn', { type: 'button', onclick: close }, 'Cancel'), h('button.btn.primary', { type: 'submit' }, icon('send'), 'Send'))), { wide: true });
 }
 
+/** Whether one of the texts contains what the person typed in the filter. */
 export const matches = (app, ...texts) => !app.query || texts.filter(Boolean).join(' ').toLowerCase().includes(app.query.toLowerCase());
 export const filterBox = (app, label) => h('label.filter', { 'data-key': 'filter' }, icon('search'),
   h('input', { type: 'search', 'data-filter': '1', value: app.query, placeholder: `${label}  /`, 'aria-label': label,
@@ -179,7 +186,8 @@ export async function load(app) {
   const args = { filter, limit: PAGE };
   if (app.project) args.project = app.project;
   const loading = paged(args);
-  // With room for both, the list opens with a conversation: what waits for you, or the latest.
+  // If there is room beside the list, open a conversation: the first one that waits for this person, or else the
+  // latest one.
   if (!app.route.thread && !picked && twoPane.matches) {
     const { list } = await loading;
     picked = (list.find(m => app.status.waiting?.some(w => (w.thread || w.id) === m.id)) || list[0])?.id ?? null;
@@ -189,7 +197,8 @@ export async function load(app) {
   return { list, more, thread };
 }
 const shownId = app => app.route.thread || (twoPane.matches ? picked : null);
-// `waiting` is one list; the others continue before the last thread's newest message.
+// Loads the pages of the list. Each page starts before the newest message of the last thread. The filter `waiting`
+// has only one page.
 async function paged(args) {
   const list = [];
   let more = false;

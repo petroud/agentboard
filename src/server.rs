@@ -1,5 +1,9 @@
-//! `agentboard up`: the web UI, the HTTP API, MCP for cloud agents, live updates and chat sync,
-//! in one process.
+//! `agentboard up`: one process with the web UI, the HTTP API, MCP for cloud agents, live updates and chat
+//! sync.
+//!
+//! A board on one machine is for the person who started it, and it listens only on this machine. A hub is for
+//! a team. People join it with an invite and sign in with a key. [`guard`] checks every request, and [`who`]
+//! finds out who sent it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,49 +28,57 @@ use crate::config;
 use crate::core::{Actor, Board, Kind, OpError, OpResult, now, random_token, sha256};
 use crate::mcp;
 
-include!(concat!(env!("OUT_DIR"), "/ui.rs")); // pub static UI: &[(&str, &[u8])]
+include!(concat!(env!("OUT_DIR"), "/ui.rs")); // build.rs makes this: pub static UI: &[(&str, &[u8])]
 
+/// The name of the browser's cookie.
 const COOKIE: &str = "agentboard";
 const COOKIE_DAYS: i64 = 30;
 const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
                    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 pub struct Options {
+    /// The IP address to listen on.
     pub host: String,
     pub port: u16,
-    /// The address people use; set it and the board is a hub.
+    /// The address that people use. If it is set, the board is a hub.
     pub url: Option<String>,
     pub name: Option<String>,
 }
 
+/// The state that every request can use.
 struct Server {
     board: Arc<Board>,
     hub: bool,
+    /// The host names that this server answers to, with their ports.
     hosts: Vec<String>,
-    /// Lets `agentboard down` stop this server: only who can read run/server.json knows it.
+    /// The key that `agentboard down` needs to stop this server. It is in run/server.json, which only the
+    /// account that runs the server can read.
     stop_key: String,
     stop: tokio::sync::Notify,
+    /// The id of the newest event. It changes with every change on the board.
     news: watch::Receiver<i64>,
-    /// Goes into the proof that a request comes from our own page: see [`page`].
+    /// The secret behind the proof that a request comes from our own page. See [`page`].
     page_key: String,
-    /// `wait` calls that are open, per person.
+    /// How many open `wait` calls the agents of each person have.
     waiting: Mutex<HashMap<String, usize>>,
 }
-/// Open `wait` calls per person: more than anyone's agents need, few enough to hold.
+/// The most open `wait` calls for the agents of one person. Without a limit, one key could use up the server.
 const MAX_WAITING: usize = 50;
 type App = Arc<Server>;
 
+/// The file where a running server saves its address and its stop key. Other commands use it to find the
+/// server.
 fn run_file() -> PathBuf {
     config::home().join("run").join("server.json")
 }
 
-/// What a server answers to `/healthz?n=…` to show that it wrote run/server.json. Another
-/// program on the same port can't.
+/// The answer to `/healthz?n=…`. It proves that this server wrote run/server.json. Another program on the
+/// same port does not know the stop key, so it can't make this answer.
 fn pulse(key: &str, nonce: &str) -> String {
     format!("ok {}", sha256(&format!("{key}:{nonce}")))
 }
 
-/// The server running for this home, if it answers.
+/// The content of run/server.json, if a server runs for this board and answers. Otherwise `None`.
 pub fn info() -> Option<Value> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(run_file()).ok()?).ok()?;
     let http: ureq::Agent =
@@ -79,6 +91,7 @@ pub fn running() -> bool {
     info().is_some()
 }
 
+/// Stop the running server. Returns `false` if there was none.
 pub fn shut_down() -> Result<bool> {
     let Some(v) = info() else { return Ok(false) };
     let http: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into();
@@ -88,7 +101,8 @@ pub fn shut_down() -> Result<bool> {
     Ok(true)
 }
 
-/// Start `agentboard up` detached from this process, its output in `agentboard.log`.
+/// Start `agentboard up` as a separate process that continues after this one ends. Its output goes to
+/// `agentboard.log`.
 pub fn start_in_background(port: Option<u16>) -> Result<()> {
     let home = config::home();
     std::fs::create_dir_all(&home)?;
@@ -105,18 +119,20 @@ pub fn start_in_background(port: Option<u16>) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0008 | 0x0000_0200); // detached, own group
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
     cmd.spawn()?;
     Ok(())
 }
 
-/// A one-time link that signs the person at this machine in to the web UI.
+/// Make a link that signs a person in to the web UI. It works once and for two minutes. A new link replaces
+/// the old one.
 pub fn login_link(board: &Board, person: &str, base: &str) -> Result<String> {
     let code = random_token(24);
     board.set_meta("login", &format!("{} {} {person}", sha256(&code), now() + 120))?;
     Ok(format!("{base}/login?k={code}"))
 }
 
+/// Run the server until Ctrl+C, a signal from the system, or `agentboard down`.
 pub fn serve(board: Arc<Board>, o: Options) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let r = runtime.block_on(run(board, o));
@@ -150,8 +166,8 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
     }
     board.set_public_url(Some(url.clone()));
 
-    // Host names this server answers to: a page elsewhere can't reach a local board by
-    // pointing its own name at 127.0.0.1.
+    // Answer only to these host names. Otherwise a web page could make its own name point at 127.0.0.1 and
+    // read a board on this machine (DNS rebinding).
     let mut hosts: Vec<String> = ["127.0.0.1", "localhost", "[::1]"].iter().map(|h| format!("{h}:{port}")).collect();
     hosts.push(format!("{at}:{port}"));
     if let Some(h) = url.split("://").nth(1) {
@@ -184,7 +200,8 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
         &json!({"local": local, "url": url, "pid": std::process::id(), "key": stop_key}).to_string(),
     )?;
 
-    // Other processes write to the same board, so look for news rather than wait to be told.
+    // The CLI and the hooks write to the board from other processes, and SQLite does not tell us. So look for
+    // a new event a few times per second.
     let watched = board.clone();
     tokio::spawn(async move {
         let mut last = watched.last_event();
@@ -200,7 +217,7 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
             }
         }
     });
-    // A question nobody has read for a while is worth a ping in chat.
+    // Mark the questions that nobody read for a while. Chat sync then pings people about them.
     let unread = board.clone();
     tokio::spawn(async move {
         loop {
@@ -234,7 +251,7 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
             }
             closes.notify_one();
         });
-    // Event streams never end by themselves: open pages get two seconds.
+    // The event streams of open pages never end by themselves, so wait at most two seconds for them.
     let late = async {
         closing.notified().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -245,10 +262,13 @@ async fn run(board: Arc<Board>, o: Options) -> Result<()> {
     }
     stop.store(true, Ordering::Relaxed);
     std::fs::remove_file(run_file()).ok();
+    // Don't wait for the thread of chat sync, because it can be in a request that takes seconds. It is safe
+    // to stop it at any point. src/connect/sync.rs says why.
     drop(sync);
     Ok(())
 }
 
+/// Return after Ctrl+C, or after a signal from the system to stop.
 async fn signalled() {
     #[cfg(unix)]
     {
@@ -281,14 +301,15 @@ fn router(app: App) -> axum::Router {
         .with_state(app)
 }
 
-/// Checks and headers for every request.
+/// Check every request before anything else sees it, and add the security headers to every answer.
 async fn guard(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
-    // A hub is for everyone, but the link that `agentboard open` made on its machine is not.
+    // Other accounts on this computer may use a hub like everybody else. They may not use a board for one
+    // person. They may not use a sign-in link from `agentboard open` either.
     if (!app.hub || req.uri().path() == "/login") && other_account(peer) {
         return (StatusCode::FORBIDDEN, "this board belongs to another account on this computer").into_response();
     }
@@ -297,14 +318,14 @@ async fn guard(
         return (StatusCode::MISDIRECTED_REQUEST, "this board does not answer to that name; start it with --url")
             .into_response();
     }
-    // A browser says which page is asking: only our own may.
+    // A browser tells us which site sent a request. Accept it only from our own pages.
     if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
         let from = origin.split("://").nth(1).unwrap_or("").to_lowercase();
         if !app.hosts.contains(&from) {
             return refuse(OpError::new("forbidden", "requests from other sites are refused"));
         }
     }
-    // Following a link to the board is fine; loading it into a page is not.
+    // Another site may link to the board. It may not load the board as an image, a script or a frame.
     let says = |h: &HeaderMap, name: &str, what: &str| h.get(name).is_some_and(|v| v.as_bytes() == what.as_bytes());
     if says(req.headers(), "sec-fetch-site", "cross-site") && !says(req.headers(), "sec-fetch-mode", "navigate") {
         return refuse(OpError::new("forbidden", "requests from other sites are refused"));
@@ -322,8 +343,8 @@ async fn guard(
     res
 }
 
-/// On Linux the system knows which account is at the other end of a local connection: a board
-/// for one person refuses everyone else (but root). Elsewhere, or when it can't tell, no.
+/// Whether this local connection comes from another account on this computer. Only Linux can tell us. Root
+/// may connect, because root can read the board's file anyway. If the system does not know, the answer is no.
 #[cfg(target_os = "linux")]
 fn other_account(peer: SocketAddr) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -337,7 +358,8 @@ fn other_account(_: SocketAddr) -> bool {
     false
 }
 
-/// The account that owns the socket with this local address, from /proc/net/tcp or tcp6.
+/// The account that owns the socket with this local address, from the text of /proc/net/tcp or tcp6. The
+/// kernel writes each address there as 32-bit words in the byte order of the machine.
 #[cfg(target_os = "linux")]
 fn socket_owner(table: &str, at: SocketAddr) -> Option<u32> {
     let words = |bytes: &[u8]| -> String {
@@ -361,6 +383,7 @@ fn socket_owner(table: &str, at: SocketAddr) -> Option<u32> {
     })
 }
 
+/// Turn an error into an HTTP answer. docs/api.md lists the status of each code.
 fn refuse(e: OpError) -> Response {
     let status = match e.code {
         "unauthorized" => StatusCode::UNAUTHORIZED,
@@ -381,13 +404,15 @@ fn reply(r: OpResult) -> Response {
     }
 }
 
-/// Run board work off the async threads: SQLite and chat calls block.
+/// Run work on the board in a separate thread. SQLite and requests to chat block, so they must not run in the
+/// threads that serve requests.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Response> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| refuse(OpError::new("internal", "something broke; see the server's log")))
 }
 
+/// A header with a short, plain value. Any other value counts as missing.
 fn text_header(h: &HeaderMap, name: &str) -> Option<String> {
     let v = h.get(name)?.to_str().ok()?;
     let ok = (1..=128).contains(&v.len())
@@ -409,15 +434,19 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
-/// Browsers send a cookie to every port of a host, and any program may listen on one. So the
-/// cookie alone is not enough: our page also sends this, which it got when signing in and keeps
-/// where only pages of this very address can read it.
+/// The proof that a request comes from our own page.
+///
+/// The cookie alone is not enough. Browsers send a cookie to every port of a host, and any program on the
+/// computer can listen on a port and read it. So the page gets this proof when it signs in. It keeps the
+/// proof in local storage, which only pages of the same address and port can read, and sends it with each
+/// request.
 fn page(app: &Server, token: &str) -> String {
     sha256(&format!("{}:{token}", app.page_key))[..32].to_string()
 }
 
-/// Who is asking: a bearer key, or the browser's cookie and our page's proof, which an event
-/// stream sends in the address because it can't send headers.
+/// Find out who sent a request. This is the owner of the key in it, or the owner of the browser's cookie if
+/// the proof of the page is there too. A browser can't add headers to an event stream, so the proof comes in
+/// the address there. That is `stream_page`.
 fn who(app: &Server, h: &HeaderMap, stream_page: Option<&str>) -> OpResult<Actor> {
     let denied = || OpError::new("unauthorized", "sign in, or send a valid key");
     if let Some(t) = bearer(h) {
@@ -441,7 +470,8 @@ fn who(app: &Server, h: &HeaderMap, stream_page: Option<&str>) -> OpResult<Actor
 
 // --- Pages ------------------------------------------------------------------------------
 
-/// `AGENTBOARD_UI_DIR` serves the UI from disk, to work on it without rebuilding.
+/// A file of the web UI. If `AGENTBOARD_UI_DIR` is set, this reads the file from that folder. So you can work
+/// on the UI without a new build.
 fn ui_file(name: &str) -> Option<Vec<u8>> {
     if let Some(dir) = std::env::var_os("AGENTBOARD_UI_DIR") {
         let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -474,8 +504,8 @@ async fn asset(Path(name): Path<String>) -> Response {
 
 // --- Signing in -------------------------------------------------------------------------
 
-/// The browser gets a key of its own, so signing out ends that one and nothing else. Returns
-/// the cookie and the page's proof.
+/// Sign a browser in. It gets its own token, so a sign-out ends only this one. Returns the cookie and the
+/// proof for the page.
 fn sign_in(app: &Server, person: &str) -> OpResult<(String, String)> {
     let token = app.board.issue_browser_token(person, COOKIE_DAYS)?;
     let secure = if app.board.public_url().is_some_and(|u| u.starts_with("https://")) { "; Secure" } else { "" };
@@ -484,10 +514,12 @@ fn sign_in(app: &Server, person: &str) -> OpResult<(String, String)> {
     Ok((cookie, page(app, &token)))
 }
 
+/// Show that the server is up. With `n`, the answer also proves which server it is. See [`pulse`].
 async fn healthz(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> String {
     q.get("n").map_or("ok".into(), |n| pulse(&app.stop_key, n))
 }
 
+/// Sign in with a person's key.
 async fn login(State(app): State<App>, Json(b): Json<Value>) -> Response {
     let r = blocking(move || {
         let a = app.board.authenticate(b["token"].as_str().unwrap_or("").trim());
@@ -504,12 +536,13 @@ async fn login(State(app): State<App>, Json(b): Json<Value>) -> Response {
     }
 }
 
-/// `agentboard open` on this machine made the code; it works once.
+/// Sign in with the link that `agentboard open` made on this machine. See [`login_link`].
 async fn login_with_code(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> Response {
     let code = q.get("k").cloned().unwrap_or_default();
     let r = blocking(move || {
         let used = || OpError::new("unauthorized", "this link was used or is too old");
-        // Looked at first and taken only when it matches: a wrong guess must not use it up.
+        // Delete the code only if it matches. Otherwise a wrong guess would use up the link of another
+        // person.
         let right = |v: &String| v.split(' ').next() == Some(sha256(&code).as_str());
         app.board.meta("login").filter(right).ok_or_else(used)?;
         let stored = app.board.take_meta("login")?.filter(right).ok_or_else(used)?;
@@ -532,7 +565,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     ([(header::SET_COOKIE, gone)], reply(Ok(json!({})))).into_response()
 }
 
-/// What an invite is for. The code comes in the body: addresses end up in logs.
+/// Show what an invite is for. The code comes in the body, because servers write addresses to their logs.
 async fn invite(State(app): State<App>, Json(b): Json<Value>) -> Response {
     match blocking(move || app.board.invite_info(b["code"].as_str().unwrap_or(""))).await {
         Ok(Some(v)) => Json(v).into_response(),
@@ -558,6 +591,7 @@ async fn join(State(app): State<App>, Json(b): Json<Value>) -> Response {
     }
 }
 
+/// `agentboard down`. Without the right key, the answer is the same as for an unknown address.
 async fn stop(State(app): State<App>, headers: HeaderMap) -> Response {
     if text_header(&headers, "x-agentboard-stop").as_deref() != Some(app.stop_key.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
@@ -597,12 +631,15 @@ async fn op(
     r.await.map(reply).unwrap_or_else(|r| r)
 }
 
+/// `after` is the last event that the page saw. `page` is its proof. See [`who`].
 #[derive(serde::Deserialize)]
 struct Stream {
     after: Option<i64>,
     page: Option<String>,
 }
 
+/// Live updates. Each change on the board is one server-sent event. It says only that something changed, and
+/// the page then loads its data again. A browser that reconnects continues where it stopped.
 async fn events(State(app): State<App>, headers: HeaderMap, Query(q): Query<Stream>) -> Response {
     let (auth_app, h, page) = (app.clone(), headers.clone(), q.page.clone());
     match blocking(move || who(&auth_app, &h, page.as_deref())).await {
@@ -631,7 +668,7 @@ async fn events(State(app): State<App>, headers: HeaderMap, Query(q): Query<Stre
                 _ = tx.closed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
-            // A revoked key stops an open stream too.
+            // Check once a minute who this is. So the stream ends soon after somebody revokes its key.
             if checked.elapsed() > Duration::from_secs(60) {
                 let (a, h, page) = (app.clone(), headers.clone(), q.page.clone());
                 if !matches!(tokio::task::spawn_blocking(move || who(&a, &h, page.as_deref())).await, Ok(Ok(_))) {
@@ -647,6 +684,7 @@ async fn events(State(app): State<App>, headers: HeaderMap, Query(q): Query<Stre
 
 // --- MCP over HTTP ----------------------------------------------------------------------
 
+/// An agent on another machine that uses MCP over HTTP.
 struct Remote {
     board: Arc<Board>,
     actor: Actor,
@@ -663,22 +701,24 @@ impl mcp::Host for Remote {
         self.board.call(&self.actor, "session.start", json!({})).ok();
     }
     fn repo(&self) -> Option<String> {
-        None // a cloud agent names the repo itself
+        None // we don't know where it works, so it must name the repo
     }
 }
 
+/// The header with the session id. The client gets the id from `initialize`.
 const SESSION: &str = "mcp-session-id";
 
 fn mcp_actor(app: &Server, h: &HeaderMap) -> OpResult<Actor> {
     let token = bearer(h).ok_or_else(|| OpError::new("unauthorized", "send Authorization: Bearer <key>"))?;
     let mut a = app.board.authenticate(token).ok_or_else(|| OpError::new("unauthorized", "that key is not valid"))?;
-    // Whatever key it uses, what talks MCP is an agent.
+    // A caller over MCP always counts as an agent, even with a person's key.
     a.kind = Kind::Agent;
     a.via = "mcp".into();
     Ok(a)
 }
 
-/// Hold a `wait` call open without holding a thread: until there is a message or time is up.
+/// Keep a `wait` call open until there is a message or the time is up. It uses no thread while it waits, so
+/// many agents can wait at once.
 async fn mcp_wait(app: &App, headers: &HeaderMap, time: Duration) -> Result<(), Response> {
     let end = tokio::time::Instant::now() + time;
     let (a, h) = (app.clone(), headers.clone());
@@ -695,7 +735,7 @@ async fn mcp_wait(app: &App, headers: &HeaderMap, time: Duration) -> Result<(), 
         news.borrow_and_update();
         let (b, a) = (app.board.clone(), actor.clone());
         let found = blocking(move || b.call(&a, "inbox", json!({"peek": true, "idle": true}))).await?;
-        // An error is left for the real call, right after this, to report.
+        // After an error, stop. The call that follows gets the same error and reports it.
         if !matches!(&found, Ok(v) if v.as_array().is_some_and(Vec::is_empty)) {
             return Ok(());
         }
@@ -706,7 +746,7 @@ async fn mcp_wait(app: &App, headers: &HeaderMap, time: Duration) -> Result<(), 
     }
 }
 
-/// One of a person's open `wait` calls, given back when it ends in whatever way.
+/// One open `wait` call of a person. When this is dropped, the person can open another one.
 struct Place(App, String);
 impl Place {
     fn take(app: &App, person: &str) -> Result<Place, Response> {
@@ -731,6 +771,8 @@ impl Drop for Place {
     }
 }
 
+/// Handle one message from an MCP client. `initialize` starts a session. After that, the client sends the id
+/// of the session with each message.
 async fn mcp_post(State(app): State<App>, headers: HeaderMap, Json(mut msg): Json<Value>) -> Response {
     if let Some(time) = mcp::waits(&msg) {
         if let Err(r) = mcp_wait(&app, &headers, time).await {
@@ -746,7 +788,8 @@ async fn mcp_post(State(app): State<App>, headers: HeaderMap, Json(mut msg): Jso
             actor.session = Some(id.clone());
             new_session = Some(id);
         } else if let Some(id) = text_header(&headers, SESSION) {
-            // The session has to be this person's; an unknown one tells the client to start over.
+            // The session must belong to this person. The status 404 tells the client to call `initialize`
+            // again.
             match app.board.session_agent(&id, &actor.person) {
                 Some(agent) => actor.agent = Some(agent),
                 None => return Err(OpError::new("not_found", "no such session: initialize again")),
@@ -776,6 +819,7 @@ async fn mcp_post(State(app): State<App>, headers: HeaderMap, Json(mut msg): Jso
     }
 }
 
+/// The client is done, so end its session.
 async fn mcp_delete(State(app): State<App>, headers: HeaderMap) -> Response {
     let r = blocking(move || {
         let mut a = mcp_actor(&app, &headers)?;
@@ -800,7 +844,7 @@ mod tests {
    1: 00000000000000000000000001000000:C351 00000000000000000000000001000000:0D63 01 00000000:00000000 00:00000000 00000000  1003        0 2 1";
         assert_eq!(socket_owner(v6, "127.0.0.1:50000".parse().unwrap()), Some(1002));
         assert_eq!(socket_owner(v6, "[::1]:50001".parse().unwrap()), Some(1003));
-        // For real: our own connection is ours, so it is let in.
+        // This test makes a real connection from its own account, so the server accepts it.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let peer = c.local_addr().unwrap();

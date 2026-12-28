@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the `agentboard` program for Linux and macOS:
+# Installs the `agentboard` program on Linux and macOS:
 #
 #   curl -fsSL https://raw.githubusercontent.com/petroud/agentboard/main/install.sh | sh
 #
@@ -7,7 +7,7 @@
 # AGENTBOARD_INSTALL_DIR    where to put it (default: ~/.local/bin)
 # AGENTBOARD_DOWNLOAD_BASE  a mirror of https://github.com/petroud/agentboard/releases
 #
-# It never uses sudo, and installs nothing that doesn't match the release's SHA256SUMS.
+# The script never uses sudo. It installs the program only if the archive matches the release's SHA256SUMS.
 
 set -eu
 
@@ -16,7 +16,7 @@ fail() {
 	exit 1
 }
 
-# fetch URL FILE
+# fetch URL FILE    downloads URL to FILE
 fetch() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL --connect-timeout 30 --retry 2 -o "$2" "$1"
@@ -37,7 +37,8 @@ sha256() {
 	fi | cut -d ' ' -f 1
 }
 
-# Everything happens in here, so a script that was cut off on the way does nothing.
+# All the work is in this function, and the last line of the script calls it. So if the download of the script
+# stops halfway, the shell runs nothing.
 main() {
 	case "$(uname -s)" in
 	Linux) os=unknown-linux-musl ;;
@@ -81,7 +82,7 @@ main() {
 
 	tar -xzf "$temp/$archive" -C "$temp" agentboard
 	mkdir -p "$dir" || fail "could not create $dir. Choose another folder with AGENTBOARD_INSTALL_DIR"
-	# Copy next to the final place, then rename: an agentboard that is running keeps running.
+	# Copy the file into the same folder first and then rename it. So an agentboard that runs now is not disturbed.
 	new="$dir/.agentboard.$$"
 	cp "$temp/agentboard" "$new" || fail "could not write to $dir. Choose another folder with AGENTBOARD_INSTALL_DIR"
 	chmod 755 "$new"

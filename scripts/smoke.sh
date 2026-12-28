@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End to end with the real binary: two people on a hub, a cloud agent over MCP, a race.
+# Tests the real binary from end to end: two people on a hub, a cloud agent over MCP, and thirty sessions that
+# claim the same task. Every board is in a temporary folder.
 #   scripts/smoke.sh [path/to/agentboard]
 set -euo pipefail
 AGENTBOARD=$(realpath "${1:-target/release/agentboard}")
@@ -13,7 +14,7 @@ unset AGENTBOARD_SESSION AGENTBOARD_AGENT CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID
 say()  { printf 'ok   %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 is()   { [ "$2" = "$3" ] && say "$1" || fail "$1: wanted '$3', got '$2'"; }
-# as <person> <session, or "" for the person> agentboard-args…
+# as PERSON SESSION ARGS…    runs agentboard for a person. With "" as the session, it runs without an agent.
 as() {
   local who=$1 session=$2; shift 2
   (cd "$TMP/web" && if [ -n "$session" ]
@@ -52,7 +53,7 @@ is "a house rule holds back an unreviewed task with 3" "$rc" 3
 as bob s-bob review web#7 --approve 'tried it' >/dev/null
 as ada s-ada done '#7' 'see web#8' >/dev/null && say "and lets it through once reviewed"
 
-# An agent asks, its person's phone answers, the waiting command returns the answer.
+# An agent asks Bob a question and waits. Bob answers over the HTTP API, and the command prints the answer.
 as ada s-ada ask 'Ship it?' --options 'Yes,Not yet' --to bob --wait 20s >"$TMP/answer" 2>/dev/null &
 ASK=$!
 BOB=$(jq -r .hub.human_token "$TMP/bob/config.json")
@@ -63,13 +64,13 @@ api "$BOB" send "{\"re\":$Q,\"text\":\"Not yet\"}" >/dev/null
 wait $ASK
 is "a question comes back with its answer" "$(cat "$TMP/answer")" "@bob: Not yet"
 
-# A browser's cookie, which other programs on a computer can get to see, is not a key.
+# Other programs on a computer can see a browser's cookie, so the API must not accept it as a key.
 COOKIE=$(curl -sS -D - -o /dev/null -H 'Content-Type: application/json' "$HUB/api/login" -d "{\"token\":\"$KEY\"}" |
   sed -n 's/^set-cookie: [^=]*=\([^;]*\).*/\1/Ip')
 is "signing in gives a cookie" "$(printf %.4s "$COOKIE")" agen
 is "and the cookie is not a key" "$(api "$COOKIE" people '{}' | jq -r .error.code)" unauthorized
 
-# A cloud agent, with a key made for it.
+# A cloud agent connects over MCP with a key of its own.
 AGENT=$(api "$KEY" credential.issue '{"kind":"agent","label":"cloud"}' | jq -r .data.token)
 mcp() { curl -sS -D "$TMP/head" -H "Authorization: Bearer $AGENT" -H 'Content-Type: application/json' \
   ${SID:+-H "Mcp-Session-Id: $SID"} "$HUB/mcp" -d "$1"; }
@@ -83,7 +84,7 @@ is "no key, no entry" "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Typ
 is "another host name is refused" "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$HUB/")" 421
 is "the web UI is served" "$(curl -sS -o /dev/null -w '%{http_code}' "$HUB/")" 200
 
-# What a security review found, tried from outside.
+# These are problems from a security review. The hub must handle each one.
 OUT=$(mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":"x"}}')
 is "malformed arguments are refused" "$(jq -r .error.code <<<"$OUT")" -32602
 is "and the hub is still there" "$(curl -sS "$HUB/healthz")" ok
@@ -100,7 +101,7 @@ is "a cookie signs in with the page's proof" "$(me -H "X-Agentboard: $(jq -r .da
 is "but not alone" "$(me; me -H 'X-Agentboard: 1')" 401401
 is "another site can't load anything" "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: no-cors' "$HUB/login?k=x")" 403
 
-# The same person on a second computer, and a machine that only has an agent's key.
+# A person joins from a second computer. Another machine joins with only an agent's key.
 AGENTBOARD_KEY=$KEY as ada2 "" join "$HUB" >/dev/null 2>&1
 is "a key joins a second computer" "$(jq -r '.person' "$TMP/ada2/config.json")" ada
 is "which gets its own key for agents" "$(jq -r '.hub.agent_token != .hub.human_token' "$TMP/ada2/config.json")" true
@@ -109,7 +110,7 @@ is "an agent's key makes no person" "$(jq -r '.hub.human_token' "$TMP/builder/co
 is "a wrong key is refused" "$(AGENTBOARD_KEY=agentboard_wrong as nobody "" join "$HUB" 2>&1 | grep -c 'agentboard:')" 1
 is "a key is refused as an argument" "$(as nobody "" join "$HUB" "$KEY" 2>&1 | grep -c 'command line')" 1
 
-# One board on one machine, thirty sessions, one task.
+# Thirty sessions on one machine claim the same task at once. Exactly one must get it.
 RACERS=()
 for i in $(seq 30); do
   { rc=0; AGENTBOARD_HOME=$TMP/race AGENTBOARD_SESSION=s$i AGENTBOARD_AGENT=claude "$AGENTBOARD" claim web#1 "try $i" >/dev/null 2>&1 || rc=$?; echo $rc >"$TMP/rc.$i"; } &

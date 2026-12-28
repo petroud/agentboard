@@ -1,5 +1,8 @@
-//! Changing people's config files: plan every change first, then write. Nothing is written
-//! when one of the files can't be understood.
+//! Changes to people's config files. A [`Plan`] collects every change first and then writes them. If we can't
+//! read one of the files, we write nothing.
+//!
+//! Before the first change to a person's file, setup makes a backup next to it. `--undo` removes only our part.
+//! If nothing else changed since then, it restores the backup.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,12 +12,14 @@ use anyhow::{Context, Result, bail};
 use super::Change;
 use super::json::Doc;
 
-/// In every file that is ours as a whole, to tell it from one a person wrote.
+/// A text in every file that is completely ours. Without it, we take the file for a person's and don't touch
+/// it.
 pub const MARK: &str = "github.com/petroud/agentboard";
+// Our part of a person's Markdown file is between these two lines.
 const START: &str = "<!-- agentboard:start -->";
 const END: &str = "<!-- agentboard:end -->";
 
-/// A file's text, or `None` when there is no such file.
+/// The text of a file, or `None` if there is no such file.
 pub fn read(path: &Path) -> Result<Option<String>> {
     match std::fs::read(path) {
         Ok(b) => Ok(Some(
@@ -41,8 +46,9 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// One change in a [`Plan`].
 enum Step {
-    /// `before` is what the file said when the change was worked out.
+    /// `before` is the text of the file when we made the plan. If the file changed since, we don't write.
     Write {
         path: PathBuf,
         before: Option<String>,
@@ -54,21 +60,23 @@ enum Step {
         path: PathBuf,
         note: String,
     },
-    /// Give the file back as it was before the first change.
+    /// Put the backup back.
     Restore {
         path: PathBuf,
     },
+    /// Change nothing and report this.
     Say(Change),
 }
 
+/// The changes of one setup, or of one undo.
 #[derive(Default)]
 pub struct Plan {
     steps: Vec<Step>,
 }
 
 impl Plan {
-    /// Change a file that belongs to the user. `ours`: our part is already in it, so its
-    /// backup was made then.
+    /// Change a person's file. If our part is already in it (`ours`), this makes no backup, because the first
+    /// change made one.
     pub fn edit(&mut self, path: &Path, before: Option<String>, after: String, ours: bool, note: &str) {
         if before.as_deref() == Some(after.as_str()) {
             return self.say(path, "unchanged", note);
@@ -77,8 +85,9 @@ impl Plan {
         self.steps.push(Step::Write { path: path.into(), before, after, backup, note: note.into() });
     }
 
-    /// Take our part out of the user's file. `same` compares the rest with the backup: when
-    /// nothing else changed since, the original comes back byte by byte.
+    /// Remove our part from a person's file. `after` is the text without it, and `empty` means that nothing
+    /// else is in the file. `same` compares the rest with a backup. If they are equal, the person gets the
+    /// original back byte by byte.
     pub fn undo(&mut self, path: &Path, before: String, after: String, empty: bool, same: impl Fn(&str) -> bool) {
         match read(&backup_path(path)) {
             Ok(Some(b)) if same(&b) => self.steps.push(Step::Restore { path: path.into() }),
@@ -97,7 +106,7 @@ impl Plan {
         }
     }
 
-    /// Write a file that is ours as a whole. One that a person put there is left alone.
+    /// Write a file that is completely ours. If a person's file is in its place, that file stays.
     pub fn own(&mut self, path: &Path, text: &str, note: &str) -> Result<()> {
         let before = read(path)?;
         if before.as_deref().is_some_and(|b| !b.contains(MARK)) {
@@ -112,7 +121,7 @@ impl Plan {
         Ok(())
     }
 
-    /// Remove a file that is ours as a whole.
+    /// Remove a file that is completely ours.
     pub fn disown(&mut self, path: &Path) -> Result<()> {
         if read(path)?.is_some_and(|b| b.contains(MARK)) {
             self.steps.push(Step::Remove { path: path.into(), note: String::new() });
@@ -120,12 +129,14 @@ impl Plan {
         Ok(())
     }
 
+    /// Report something about a file without a change to it.
     pub fn say(&mut self, path: &Path, what: &'static str, note: &str) {
         self.steps.push(Step::Say(Change { path: path.into(), what, note: note.into() }));
     }
 
+    /// Make the changes and report them. With `dry_run`, only report them.
     pub fn apply(self, dry_run: bool) -> Result<Vec<Change>> {
-        // Find what would fail before the first write.
+        // Look for files that we can't write before we write the first one.
         for s in &self.steps {
             if let Step::Write { path, .. } | Step::Remove { path, .. } | Step::Restore { path } = s {
                 writable(path)?;
@@ -174,7 +185,7 @@ impl Plan {
     }
 }
 
-/// A skill's own folder goes with it; a folder with anything else in it stays.
+/// Remove the folder of our skill after its file. A folder with other files in it stays.
 fn remove_empty_folder(file: &Path) {
     if let Some(dir) = file.parent()
         && dir.file_name().is_some_and(|n| n == "agentboard")
@@ -183,7 +194,7 @@ fn remove_empty_folder(file: &Path) {
     }
 }
 
-/// The file itself when `path` is a link into, say, a dotfiles repo.
+/// The real file behind a symbolic link. Some people link their config files into a dotfiles repo.
 fn target(path: &Path) -> PathBuf {
     let mut at = path.to_path_buf();
     for _ in 0..32 {
@@ -202,7 +213,7 @@ fn writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write all or nothing, through links, keeping the file's permissions.
+/// Write a file completely or not at all. This keeps the permissions of the file, and a link stays a link.
 fn write(path: &Path, text: &str) -> Result<()> {
     let to = target(path);
     let act = || -> std::io::Result<()> {
@@ -217,7 +228,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
             let old = std::fs::metadata(&to);
             let mut new = std::fs::OpenOptions::new();
             new.write(true).create(true).truncate(true);
-            // It may hold keys: never readable by others, not even for a moment.
+            // The file may contain keys, so other accounts must not be able to read the temporary copy.
             #[cfg(unix)]
             if old.is_ok() {
                 std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
@@ -239,10 +250,11 @@ fn write(path: &Path, text: &str) -> Result<()> {
     act().with_context(|| format!("can't write {}", path.display()))
 }
 
-/// Our lines in a Markdown file, between two comments.
+/// Our lines in a person's Markdown file, between two HTML comments.
 pub struct Block<'a>(pub &'a str);
 
 impl Block<'_> {
+    /// Where our lines start and end.
     fn span(path: &Path, text: &str) -> Result<Option<(usize, usize)>> {
         let Some(a) = text.find(START) else { return Ok(None) };
         let Some(n) = text[a..].find(END) else {

@@ -1,14 +1,17 @@
-//! Keeps the board and its chat channels the same: posts what is in the outbox, brings in
-//! what linked people write, and shows in chat what was read and answered.
+//! Chat sync. It posts board messages in chat and brings what linked people write in chat to the board. It
+//! also shows in chat that somebody read or answered a message.
 //!
-//! Everything it needs to remember is in the database, so it can stop at any point:
+//! A row in `deliveries` stands for one message in one channel. `src/core/messages.rs` makes a row with the
+//! status `pending`, and this module posts it.
 //!
-//! - A message is posted when its `deliveries` row says so. `attempts` goes up before the
-//!   request is made, so after a crash the connector is told to look for a post that got
-//!   through ([`Card::retry`]). It also tells our own posts (1 or more) from posts that came
-//!   from chat (0), which are a person's and can't be edited.
-//! - A post is stored together with its external id, and the channel's cursor is saved only
-//!   after the whole batch: a crash in between reads the batch again and skips what is there.
+//! Everything that this module must remember is in the database, so it can stop at any point:
+//!
+//! - `attempts` goes up before each request. So after a crash, we know that the post may already be in
+//!   chat, and the connector looks for it ([`Card::retry`]). `attempts` also shows whose post it is. It is 1
+//!   or more for our own posts and 0 for a post that a person wrote, which we can't edit.
+//! - The board saves a post from chat together with its external id. We save the cursor of the channel
+//!   after the whole batch. After a crash in between, we read the batch again and skip the posts that the
+//!   board already has.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,20 +26,25 @@ use serde_json::{Value, json};
 use super::{Card, Cause, Connector, Inbound, Reaction, cause};
 use crate::core::{self, Actor, Board, Kind, NewEvent, Origin, now};
 
-/// A message the service keeps refusing is given up on after this many tries.
+/// We give up on a post after the service refused it this many times.
 const MAX_ATTEMPTS: i64 = 8;
+/// The longest wait between two tries, in seconds.
 const MAX_BACKOFF: i64 = 15 * 60;
-/// While the service is down nothing is given up on, and tries stay this frequent.
+/// The same while the service is down or rejects the token. Then we never give up.
 const MAX_OUTAGE_BACKOFF: i64 = 5 * 60;
-/// Posts, edits and reactions per connector and round, so that reading is never held up long.
+/// How many posts, and how many edits, pings and reactions, one round sends at most. This keeps the wait for
+/// new posts from chat short.
 const PER_ROUND: usize = 15;
-/// Threads quiet for longer than this are no longer looked into for new replies.
+/// We look for new replies in a thread until its last message is this old.
 const WATCH_SECS: i64 = 7 * 86400;
+/// The most threads per channel that we look into.
 const WATCH_MAX: i64 = 60;
+/// We add reactions to a post until it is this old.
 const REACT_SECS: i64 = 14 * 86400;
+/// How a link code starts. A person posts the code in chat to link their account. See [`link`].
 const CODE: &str = "agentboard-link-";
 
-/// What one round did.
+/// What one round did. The tests check the counts.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Report {
     pub posted: usize,
@@ -46,10 +54,11 @@ pub struct Report {
     pub imported: usize,
     pub linked: usize,
     pub errors: Vec<String>,
-    /// Channels something was posted to or read from.
+    /// The channels where something happened.
     busy: Vec<i64>,
 }
 
+/// A synced channel, as the database has it.
 struct Channel {
     id: i64,
     project: Option<String>,
@@ -61,20 +70,22 @@ struct Channel {
 
 // --- Running ----------------------------------------------------------------------------
 
+/// The thread for one service.
 struct Worker {
     token: String,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
-/// Run until `stop`: one thread per connected service, so that one being down does not slow
-/// the other. A changed token restarts its thread.
+/// Run chat sync until `stop`. Each connected service gets a thread of its own, so a slow service does not
+/// hold up the other one. When a token changes, its thread starts again.
 pub fn run(board: Arc<Board>, stop: Arc<AtomicBool>) {
     supervise(board, stop, &|kind, token| super::build(kind, token, super::api_base(kind).as_deref()).ok())
 }
 
 type Build<'a> = &'a dyn Fn(&str, &str) -> Option<Box<dyn Connector>>;
 
+/// The loop of [`run`]. `build` makes the connectors, so that a test can pass its own.
 pub(super) fn supervise(board: Arc<Board>, stop: Arc<AtomicBool>, build: Build) {
     let mut workers: HashMap<String, Worker> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
@@ -113,6 +124,7 @@ fn tokens(c: &Connection) -> Result<HashMap<String, String>> {
     Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Sleep, but wake up soon after `stop`.
 fn nap(stop: &AtomicBool, time: Duration) {
     let end = Instant::now() + time;
     while !stop.load(Ordering::Relaxed) && Instant::now() < end {
@@ -120,9 +132,11 @@ fn nap(stop: &AtomicBool, time: Duration) {
     }
 }
 
+/// The work of one thread: one round after another.
 fn work(board: &Board, connector: &dyn Connector, stop: &AtomicBool) {
     let mut pace = Pace::default();
-    // A restart or a new token: don't sit out the wait that the old one was given.
+    // We start after a restart or with a new token. The old wait times may no longer apply, so try everything
+    // now.
     let ready = "UPDATE deliveries SET next_try = 0 WHERE next_try > 0 AND status = 'pending'
        AND channel IN (SELECT id FROM channels WHERE connector = ?1)";
     board.tx(|db| Ok(db.execute(ready, [connector.kind()])?)).ok();
@@ -132,8 +146,8 @@ fn work(board: &Board, connector: &dyn Connector, stop: &AtomicBool) {
     }
 }
 
-/// When to read each channel next: every 3 seconds while there is traffic, slowing down to
-/// 15 when it is quiet, and to a minute while it fails.
+/// When to read each channel next. We read a busy channel every 3 seconds and a quiet one every 15. While
+/// reading fails, the wait grows to a minute.
 #[derive(Default)]
 struct Pace(HashMap<i64, (Instant, f64)>);
 
@@ -142,7 +156,8 @@ impl Pace {
         self.0.get(&channel).is_none_or(|(next, _)| *next <= Instant::now())
     }
 
-    /// `channels`: how many share the service's limit (Slack: 50 reads a minute).
+    /// Plan the next read. All `channels` share the rate limit of the service, so the wait grows with their
+    /// number. Slack allows 50 reads per minute.
     fn after(&mut self, channel: i64, channels: usize, outcome: Outcome) {
         let fast = (channels as f64 * 1.5).max(3.0);
         let wait = self.0.get(&channel).map_or(fast, |(_, w)| *w);
@@ -156,6 +171,7 @@ impl Pace {
     }
 }
 
+/// How the last read of a channel went.
 enum Outcome {
     Busy,
     Quiet,
@@ -163,7 +179,7 @@ enum Outcome {
     Failed,
 }
 
-/// One full round over every connector, every channel read once: how tests drive the engine.
+/// One round for every connector, which reads every channel once. The tests use this in place of [`run`].
 #[cfg(test)]
 pub fn step(board: &Board, connectors: &HashMap<String, Box<dyn Connector>>) -> Report {
     let mut all = Report::default();
@@ -183,9 +199,11 @@ pub fn step(board: &Board, connectors: &HashMap<String, Box<dyn Connector>>) -> 
     all
 }
 
+/// Send what is due, then read the channels that are due. Without a `pace`, read all of them.
 fn round(board: &Board, c: &dyn Connector, mut pace: Option<&mut Pace>) -> Report {
     let mut r = Report::default();
-    // Posting, then what depends on it. A service that is down is asked once, not four times.
+    // Posts go first, because the other steps need them. If a step finds that the service is down, skip the
+    // rest.
     let steps = [outbound, edits, pings, reactions];
     for step in steps {
         match step(board, c, &mut r) {
@@ -246,15 +264,15 @@ fn channels(c: &Connection, kind: &str) -> Result<Vec<Channel>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Tell the web UI to look again.
+/// Tell the web UI that the state of the sync changed, so that it loads its data again.
 fn changed(c: &Connection, project: Option<&str>, message: Option<i64>) -> Result<()> {
     let system = Actor::new("agentboard", Kind::System, "sync");
     core::event(c, &system, NewEvent { kind: "sync.changed", project, text: "", claim: None, message })?;
     Ok(())
 }
 
-/// Show what is wrong where people look for it: on the channel, and on the connector when
-/// it concerns all of it.
+/// Save an error where people see it: on the channel, and also on the connector if the whole service has the
+/// problem.
 fn fault(board: &Board, kind: &str, channel: i64, e: &anyhow::Error) -> Result<()> {
     let text = format!("{e:#}");
     board.tx(|c| {
@@ -269,19 +287,20 @@ fn fault(board: &Board, kind: &str, channel: i64, e: &anyhow::Error) -> Result<(
 
 // --- Board to chat ----------------------------------------------------------------------
 
-/// A delivery to work on.
+/// A row of `deliveries` to work on.
 struct Job {
     id: i64,
     message: i64,
     channel: i64,
     external: String,
-    /// The channel shows more than one project.
+    /// The channel is for all projects, so its posts must name their project.
     shared: bool,
     attempts: i64,
     external_id: Option<String>,
     external_thread: Option<String>,
 }
 
+/// The start of every query for jobs. `?1` is the kind of the connector and `?2` is the time now.
 const JOB: &str =
     "SELECT d.id, d.message, d.channel, ch.external, ch.project IS NULL, d.attempts, d.external_id, d.external_thread
    FROM deliveries d JOIN channels ch ON ch.id = d.channel JOIN messages m ON m.id = d.message
@@ -300,14 +319,15 @@ fn job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     })
 }
 
+/// How many seconds to wait after this many tries: 10, 20, 40 and so on.
 fn backoff(attempts: i64) -> i64 {
     (10 << (attempts - 1).clamp(0, 10)).min(MAX_BACKOFF)
 }
 
-/// Post what is due, oldest first. Returns false when the service can't take more now.
+/// Post the messages that are due, oldest first. Returns `false` if the service can't take more now.
 fn outbound(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     for _ in 0..PER_ROUND {
-        // A reply waits while anything earlier in its thread is still to be posted there.
+        // A reply waits until every earlier message of its thread is in the channel.
         let sql = format!(
             "{JOB} AND d.status = 'pending' AND NOT EXISTS (
                SELECT 1 FROM deliveries e JOIN messages n ON n.id = e.message
@@ -318,8 +338,9 @@ fn outbound(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> 
         let due =
             board.read(|db| Ok(db.prepare_cached(&sql)?.query_row(params![c.kind(), now()], job).optional()?))?;
         let Some(mut j) = due else { return Ok(true) };
-        // Counted before the request: see the top of this file. `edit` 2: this post already
-        // shows the change; a change that comes while we post sets it back to 1.
+        // Count the try before the request. The top of this file says why. `edit` is 1 when a card must change.
+        // This post will show the current state, so 1 becomes 2. If the message changes again while we post,
+        // `edit` goes back to 1.
         let before = j.attempts;
         j.attempts += 1;
         board.tx(|db| {
@@ -368,7 +389,8 @@ fn outbound(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> 
     Ok(true)
 }
 
-/// A post did not go out. What held it up decides who waits and whether it counts.
+/// Plan the next try after a failed post. The cause decides which other posts wait too, and if this try
+/// counts.
 fn postpone(db: &Connection, kind: &str, j: &Job, before: i64, cause: Cause, error: &str) -> Result<()> {
     let hold = |until: i64, channel: Option<i64>| {
         db.execute(
@@ -385,7 +407,7 @@ fn postpone(db: &Connection, kind: &str, j: &Job, before: i64, cause: Cause, err
     };
     match cause {
         Cause::Wait(secs) => {
-            // Nothing was posted, so it does not count as a try.
+            // The service did not look at the post, so this try does not count.
             let until = now() + secs as i64;
             set(before, until, None)?;
             hold(until, None)?;
@@ -403,7 +425,7 @@ fn postpone(db: &Connection, kind: &str, j: &Job, before: i64, cause: Cause, err
             let until = now() + backoff(j.attempts);
             set(j.attempts, until, Some(error))?;
             if cause == Cause::Setup {
-                // Everything else for this channel would fail the same way.
+                // All other posts in this channel would fail for the same reason.
                 hold(until, Some(j.channel))?;
             }
         }
@@ -411,7 +433,8 @@ fn postpone(db: &Connection, kind: &str, j: &Job, before: i64, cause: Cause, err
     Ok(())
 }
 
-/// Where this message's thread lives in the channel: at its first message there.
+/// The external id of the thread that this message belongs to in the channel. `None` if no message of the
+/// thread is there yet.
 fn anchor(c: &Connection, j: &Job) -> Result<Option<String>> {
     Ok(c.prepare_cached(
         "SELECT coalesce(d.external_thread, d.external_id) FROM deliveries d JOIN messages m ON m.id = d.message
@@ -423,15 +446,15 @@ fn anchor(c: &Connection, j: &Job) -> Result<Option<String>> {
     .optional()?)
 }
 
-/// Cards that no longer match: a question was answered, a task finished.
+/// Edit the posts whose message changed. For example, somebody answered the question or finished the task.
 fn edits(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     let jobs = some_jobs(board, c.kind(), "d.edit > 0 AND d.status = 'sent' AND d.external_id IS NOT NULL")?;
     for j in jobs {
         let mine = j.attempts > 0;
-        // 2: being edited. A change that comes meanwhile sets it back to 1.
+        // 2 means that we edit the post now. If the message changes again, `edit` goes back to 1.
         set(board, &j, "edit = CASE WHEN attempts > 0 THEN 2 ELSE 0 END")?;
         if !mine {
-            continue; // a person's own post
+            continue; // a person wrote this post, so we can't edit it
         }
         let external_id = j.external_id.as_deref().unwrap_or_default();
         let done = card(board, c.kind(), &j, true).and_then(|card| c.edit(&j.external, external_id, &card));
@@ -440,7 +463,8 @@ fn edits(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
                 out.edited += 1;
                 set(board, &j, "edit = CASE edit WHEN 1 THEN 1 ELSE 0 END, next_try = 0")?;
             }
-            // Deleted, or too old to be edited: the thread still tells the story.
+            // Somebody deleted the post, or it is too old to edit. The replies in the thread still show what
+            // happened.
             Err(Cause::Refused) => set(board, &j, "edit = CASE edit WHEN 1 THEN 1 ELSE 0 END, next_try = 0")?,
             Err(why) => {
                 if !later(board, &j, why)? {
@@ -452,14 +476,14 @@ fn edits(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     Ok(true)
 }
 
-/// Questions nobody has read: one line in the thread that pings the person.
+/// Ping the person about a question that nobody read. The ping is a short reply in the thread.
 fn pings(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     let jobs = some_jobs(board, c.kind(), "d.ping > 0 AND d.status = 'sent' AND d.external_id IS NOT NULL")?;
     for j in jobs {
         let m = board.message(j.message)?;
         let from = &m["from"];
         let read = m["reads"].as_array().into_iter().flatten().any(|r| {
-            r["person"] != from["person"] || r["kind"] != from["kind"] // the sender has read it, of course
+            r["person"] != from["person"] || r["kind"] != from["kind"] // the sender's own read does not count
         });
         if m["open"] != true || read {
             set(board, &j, "ping = 0")?;
@@ -491,7 +515,7 @@ fn pings(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     Ok(true)
 }
 
-/// A person's post gets 👀 once someone else has read it on the board, ✅ once it is answered.
+/// Add 👀 to a person's post after somebody else read it on the board, and ✅ after somebody answered it.
 fn reactions(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool> {
     let want = "CASE WHEN m.answered_by IS NOT NULL THEN 2
         WHEN EXISTS (SELECT 1 FROM reads r WHERE r.message = m.id AND (r.person != m.from_person OR r.kind != m.from_kind))
@@ -512,7 +536,7 @@ fn reactions(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool>
                 out.reacted += 1;
                 set(board, &j, if answered { "reacted = 2" } else { "reacted = 1" })?;
             }
-            // Deleted, or reactions are not allowed here: not worth asking again.
+            // Somebody deleted the post, or the bot may not react here. Don't try this post again.
             Err(Cause::Refused | Cause::Setup) => set(board, &j, "reacted = 2")?,
             Err(why) => {
                 if !later(board, &j, why)? {
@@ -524,6 +548,7 @@ fn reactions(board: &Board, c: &dyn Connector, out: &mut Report) -> Result<bool>
     Ok(true)
 }
 
+/// The next jobs that match `filter`, for one round.
 fn some_jobs(board: &Board, kind: &str, filter: &str) -> Result<Vec<Job>> {
     let sql = format!("{JOB} AND {filter} ORDER BY d.message, d.id LIMIT {PER_ROUND}");
     board.read(|db| {
@@ -532,6 +557,7 @@ fn some_jobs(board: &Board, kind: &str, filter: &str) -> Result<Vec<Job>> {
     })
 }
 
+/// Change the row of a job. `what` is SQL from this file, never text from outside.
 fn set(board: &Board, j: &Job, what: &str) -> Result<()> {
     board.tx(|db| {
         db.prepare_cached(&format!("UPDATE deliveries SET {what} WHERE id = ?1"))?.execute([j.id])?;
@@ -539,7 +565,7 @@ fn set(board: &Board, j: &Job, what: &str) -> Result<()> {
     })
 }
 
-/// Try an edit, ping or reaction again later. False when the whole service has to wait.
+/// Plan the next try of an edit, a ping or a reaction. Returns `false` if the whole service has to wait.
 fn later(board: &Board, j: &Job, why: Cause) -> Result<bool> {
     let secs = match why {
         Cause::Wait(secs) => secs as i64,
@@ -556,13 +582,15 @@ fn str_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_string()
 }
 
+/// The name of a person, or their handle if there is no such person.
 fn name(c: &Connection, person: &str) -> Result<String> {
     let found =
         c.prepare_cached("SELECT name FROM people WHERE id = ?1")?.query_row([person], |r| r.get(0)).optional()?;
     Ok(found.unwrap_or_else(|| person.to_string()))
 }
 
-/// The accounts to ping for a message: the person it is for, or everyone when it is for all.
+/// The accounts to ping for a message. If it has no recipient, these are all people except the writer and
+/// the people who are away.
 fn accounts(c: &Connection, kind: &str, m: &Value) -> Result<Vec<String>> {
     let from = &m["from"];
     let writer = if from["kind"] == "human" { from["person"].as_str() } else { None };
@@ -575,7 +603,7 @@ fn accounts(c: &Connection, kind: &str, m: &Value) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// "Ada's Claude", or "Ada" for Ada in person.
+/// The sender in words: "Ada's Claude" for an agent and "Ada" for a person.
 fn who(from: &Value) -> String {
     let name = str_of(from, "name");
     let agent = match from["agent"].as_str().unwrap_or("agent") {
@@ -590,7 +618,8 @@ fn who(from: &Value) -> String {
     }
 }
 
-/// What people see of a message in chat: never its `details`.
+/// Make the card of a message. It never contains the `details`, because those are for agents. `threaded`
+/// tells if the post goes in the thread of its conversation.
 fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
     let m = board.message(j.message)?;
     let (m_type, open) = (str_of(&m, "type"), m["open"] == true);
@@ -652,7 +681,7 @@ fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
         _ if target.is_empty() => format!("ℹ️ {who}"),
         _ => format!("ℹ️ {who}, for {target}"),
     };
-    // A reply whose thread is not in this channel stands alone: say what it is about.
+    // The thread of this reply is not in this channel, so say what the reply is about.
     let is_root = m["thread"].as_i64().is_none_or(|t| t == j.message);
     let headline = if is_root || threaded { headline } else { format!("{headline}, about “{root}”") };
     let options: Vec<String> =
@@ -669,7 +698,7 @@ fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
     if let Some(p) = project {
         footer = if footer.is_empty() { p } else { format!("{p}  ·  {footer}") };
     }
-    // Agents are not pinged through a person's phone; an alert is for everyone.
+    // A message for agents pings nobody, because their people don't have to act. An alert pings everyone.
     let ping = !to_agents
         && match m_type.as_str() {
             "ask" | "request" => open && to.is_some(),
@@ -685,7 +714,7 @@ fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
         options,
         mentions: if ping { board.read(|db| accounts(db, kind, &m))? } else { vec![] },
         url: board.public_url().map(|u| {
-            // The conversation in the web UI.
+            // This is the page of the conversation in the web UI.
             format!("{}/#/talk/{}", u.trim_end_matches('/'), m["thread"].as_i64().unwrap_or(j.message))
         }),
         thread_title: root,
@@ -695,6 +724,7 @@ fn card(board: &Board, kind: &str, j: &Job, threaded: bool) -> Result<Card> {
 
 // --- Chat to board ----------------------------------------------------------------------
 
+/// Read the new posts of a channel and bring them to the board.
 fn inbound(board: &Board, c: &dyn Connector, ch: &Channel, out: &mut Report) -> Result<()> {
     let watch: Vec<String> = board.read(|db| {
         let mut q = db.prepare_cached(
@@ -711,9 +741,9 @@ fn inbound(board: &Board, c: &dyn Connector, ch: &Channel, out: &mut Report) -> 
     for p in &posts {
         take(board, c, ch, p, out)?;
     }
-    // Saved last: until here a crash means reading the batch again, never losing it.
+    // Save the cursor last. After a crash before this point, we read the batch again and lose nothing.
     let stale = ch.last_ok.is_none_or(|t| now() - t >= 30);
-    // That we can read does not mean that we can post.
+    // This read worked, but posts may still fail. So keep the error while a failed post waits.
     let healed = ch.error.is_some()
         && board.read(|db| {
             let sql = "SELECT NOT EXISTS (SELECT 1 FROM deliveries WHERE channel = ?1 AND status = 'pending' AND error IS NOT NULL)";
@@ -733,7 +763,7 @@ fn inbound(board: &Board, c: &dyn Connector, ch: &Channel, out: &mut Report) -> 
     Ok(())
 }
 
-/// One post from chat. An error stops the batch; it is read again next time.
+/// Handle one post from chat. An error stops the batch, and the next round reads it again.
 fn take(board: &Board, c: &dyn Connector, ch: &Channel, p: &Inbound, out: &mut Report) -> Result<()> {
     let known: bool = board.read(|db| {
         Ok(db
@@ -749,7 +779,7 @@ fn take(board: &Board, c: &dyn Connector, ch: &Channel, p: &Inbound, out: &mut R
         c.post(&ch.external, Some(thread), &card)
     };
     if let Some(code) = find_code(&p.text) {
-        // Whatever comes of it, a message with a code in it goes no further.
+        // A post with a code never becomes a message, even if the code is wrong.
         match board.tx(|db| link(db, c.kind(), ch, p, &code))? {
             Some(name) => {
                 out.linked += 1;
@@ -764,7 +794,8 @@ fn take(board: &Board, c: &dyn Connector, ch: &Channel, p: &Inbound, out: &mut R
     }
     let person: Option<String> = board.read(|db| person(db, c.kind(), &p.user))?;
     let Some(person) = person else {
-        // The board acts on what its people say, and a channel can have anyone in it.
+        // Anyone can be in a channel, and the board accepts messages only from its own people. Tell a stranger
+        // this once per channel.
         let hint = format!("chat.hint {} {}", ch.id, p.user);
         if board.meta(&hint).is_none() {
             board.set_meta(&hint, &now().to_string())?;
@@ -790,7 +821,8 @@ fn take(board: &Board, c: &dyn Connector, ch: &Channel, p: &Inbound, out: &mut R
     match board.call(&actor, "send", params) {
         Ok(_) => out.imported += 1,
         Err(e) if e.code == "internal" => return Err(e.into()),
-        // The board said no (a secret in the text, say): tell the person, they can't see it.
+        // The board refused the message, for example because it contains a secret. The person can't see that in
+        // chat, so tell them.
         Err(e) => {
             say(format!("The board did not take this: {}", e.message)).ok();
         }
@@ -798,7 +830,7 @@ fn take(board: &Board, c: &dyn Connector, ch: &Channel, p: &Inbound, out: &mut R
     Ok(())
 }
 
-/// The board thread that a chat thread, or the message someone replied to, belongs to.
+/// The board thread for a thread in chat, or for a post that somebody replied to.
 fn board_thread(c: &Connection, channel: i64, external: &str) -> Result<Option<i64>> {
     Ok(c.prepare_cached(
         "SELECT coalesce(m.thread, m.id) FROM deliveries d JOIN messages m ON m.id = d.message
@@ -808,6 +840,9 @@ fn board_thread(c: &Connection, channel: i64, external: &str) -> Result<Option<i
     .optional()?)
 }
 
+/// The parameters of `send` for a post. A post in the thread `root` becomes a reply. Any other post becomes an
+/// `ask` if it ends with a question mark, and otherwise an `fyi`. If it mentions exactly one person, it is for
+/// that person.
 fn as_message(
     c: &Connection,
     kind: &str,
@@ -833,9 +868,11 @@ fn as_message(
     )
 }
 
-/// What a reply in a thread answers, and the text to send. A thread can hold several
-/// questions (an agent asks on its task's thread): the newest open one a person can answer
-/// comes before the first message. "2" or "ship it" stands for that option.
+/// Find the message that a reply in a thread answers, and the text to send.
+///
+/// A thread can hold several questions, because an agent asks in the thread of its task. The reply answers
+/// the newest open question for this person. If there is none, it answers the first message. If the reply
+/// chooses an option, as in "2" or "ship it", the text to send is that option.
 fn answer_to(c: &Connection, root: i64, person: &str, text: &str) -> Result<(i64, String)> {
     let mut q = c.prepare_cached(
         "SELECT id, options, answered_by IS NULL FROM messages
@@ -857,7 +894,7 @@ fn answer_to(c: &Connection, root: i64, person: &str, text: &str) -> Result<(i64
     Ok((open.unwrap_or(root), text.to_string()))
 }
 
-/// The option meant by "2", "2.", "#2", "2️⃣" or its own words.
+/// The option that a text chooses, by number ("2", "2.", "#2" or "2️⃣") or by its words.
 fn pick(options: &[String], text: &str) -> Option<String> {
     let said: String = text.trim().chars().filter(|c| !matches!(c, '\u{FE0F}' | '\u{20E3}')).collect();
     let said = said.trim_matches(|c: char| matches!(c, '*' | '`' | '"' | '“' | '”') || c.is_whitespace());
@@ -873,6 +910,7 @@ fn pick(options: &[String], text: &str) -> Option<String> {
 
 // --- Accounts ---------------------------------------------------------------------------
 
+/// The person who linked this account.
 fn person(c: &Connection, kind: &str, account: &str) -> Result<Option<String>> {
     Ok(c.prepare_cached(
         "SELECT l.person FROM links l JOIN people p ON p.id = l.person
@@ -882,15 +920,16 @@ fn person(c: &Connection, kind: &str, account: &str) -> Result<Option<String>> {
     .optional()?)
 }
 
-/// A link code anywhere in the text, in the form it is stored in.
+/// Find a link code in a text. Returns it in the form that the database has.
 fn find_code(text: &str) -> Option<String> {
-    // ASCII lowercasing keeps every byte where it was.
+    // ASCII lowercase keeps every byte in its place, so `at` is also right for `text`.
     let at = text.to_ascii_lowercase().find(CODE)? + CODE.len();
     let code: String = text[at..].chars().take_while(char::is_ascii_alphanumeric).take(12).collect();
     (code.len() == 6).then(|| format!("{CODE}{}", code.to_uppercase()))
 }
 
-/// Use up a code: the account that posted it belongs to whoever asked for it.
+/// Link the account that posted a code to the person who asked for the code. Each code works once. Returns the
+/// name of the person, or `None` if the code is wrong or too old.
 fn link(db: &Connection, kind: &str, ch: &Channel, p: &Inbound, code: &str) -> Result<Option<String>> {
     let found: Option<String> = db
         .query_row("SELECT person FROM link_codes WHERE code = ?1 AND expires > ?2", params![code, now()], |r| r.get(0))

@@ -1,9 +1,10 @@
-//! Slack, through the Web API with a bot token of the team's own app (docs/slack.md).
+//! The Slack connector. It uses the Web API with the bot token of the team's own app. See docs/slack.md.
 //!
-//! New posts are found by reading a channel's history from the newest message back to the
-//! last one seen. That order is documented, whatever `oldest` would do, and the newest page
-//! also carries `latest_reply` for its threads. Threads whose first message has scrolled off
-//! that page are looked into one by one, a few per round.
+//! To find new posts, it reads the history of a channel from the newest post back to the last one that it
+//! saw. Slack documents this order. The newest page also gives `latest_reply` for each thread on it, which
+//! shows the threads with new replies. The connector looks into older threads one by one, a few per round.
+//!
+//! Slack identifies a post by its timestamp (`ts`) and a thread by the `ts` of its first post.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -17,33 +18,38 @@ use super::{Card, Cause, Connector, Http, Inbound, Reaction, RemoteChannel, cut,
 use crate::core::now;
 
 const API: &str = "https://slack.com/api";
-/// Messages read each time; more only when that many came in since the last look.
+/// How many posts to read each time. If all of them are new, we read more pages.
 const PAGE: usize = 50;
-/// Pages read per call when catching up, so that one busy channel can't hold up the rest.
+/// How many pages one call reads at most, so that a busy channel can't hold up the others.
 const CATCH_UP_PAGES: usize = 8;
-/// A section block holds 3000 characters; a little room is left for closing marks.
+/// The most characters that we put in a section block. Slack allows 3000. The rest is room for the marks
+/// that close a code block.
 const SECTION: usize = 2900;
-/// Longer texts are cut, with a pointer to the board.
+/// We cut a longer text and say that the rest is on the board.
 const BODY: usize = 8 * 1024;
-/// How long the last reply seen in a thread is remembered.
+/// How long to remember the last reply that we saw in a thread.
 const MARK_SECS: i64 = 14 * 86400;
 const MAX_MARKS: usize = 500;
 
+/// A connection to one Slack workspace.
 pub struct Slack {
     http: Http,
-    /// Who we are, from auth.test.
+    /// The answer of `auth.test`, which says who the bot is.
     me: Mutex<Option<Value>>,
+    /// Account → name.
     names: Mutex<HashMap<String, String>>,
     backlog: Mutex<HashMap<String, Backlog>>,
     last_post: Mutex<HashMap<String, Instant>>,
-    /// Looks into older threads that may still be made, and when that was worked out.
+    /// How many older threads we may look into, and when we last calculated it. See [`Slack::looks`].
     looks: Mutex<(f64, Instant)>,
+    /// Channel → which older thread is next.
     turn: Mutex<HashMap<String, usize>>,
-    /// Slack allows about one post per second per channel.
+    /// The time between two posts in a channel. Slack allows about one per second.
     pub(super) gap: Duration,
 }
 
-/// Pages read so far of a long catch-up. In memory only: after a restart it starts again.
+/// The pages that we read so far, when there are too many new posts for one call. This is only in memory.
+/// After a restart, the connector reads the pages again.
 #[derive(Default)]
 struct Backlog {
     since: String,
@@ -51,19 +57,21 @@ struct Backlog {
     messages: Vec<Value>,
 }
 
-/// Slack timestamps are fixed-width decimals: they sort as strings.
+/// Where we are in a channel. Slack timestamps are decimals with a fixed width, so we can compare them as
+/// strings.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 struct Cursor {
-    /// The newest top-level post seen.
+    /// The newest post that we saw in the channel itself.
     ts: String,
-    /// Replies up to here are taken as seen in threads without a mark.
+    /// In a thread without a mark, we count replies up to here as seen.
     floor: String,
-    /// Thread → the last reply seen in it.
+    /// Thread → the last reply that we saw in it.
     #[serde(default)]
     marks: BTreeMap<String, String>,
 }
 
 impl Cursor {
+    /// The last reply that we saw in a thread.
     fn mark(&self, root: &str) -> String {
         match self.marks.get(root) {
             Some(m) => m.clone(),
@@ -71,6 +79,8 @@ impl Cursor {
         }
     }
 
+    /// Forget marks that are old or too many, so that the cursor stays small. The floor rises to the newest
+    /// mark that we forget. So the replies before that mark still count as seen.
     fn prune(&mut self) {
         let old = format!("{}.000000", now() - MARK_SECS);
         let mut by_age: Vec<(String, String)> = self.marks.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
@@ -103,14 +113,16 @@ impl Slack {
         }
     }
 
-    /// Methods that read take their arguments in the address, the others as JSON.
+    /// Call a method that reads. Slack takes its arguments in the address.
     fn get(&self, method: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.judge(method, self.http.call(method, "GET", &format!("/{method}"), query, None)?.body)
     }
+    /// Call a method that writes. Slack takes its arguments as JSON.
     fn send(&self, method: &str, bucket: &str, body: Value) -> Result<Value> {
         self.judge(method, self.http.call(bucket, "POST", &format!("/{method}"), &[], Some(&body))?.body)
     }
 
+    /// Turn an answer into a result. Slack reports most errors with status 200 and `"ok": false`.
     fn judge(&self, method: &str, v: Value) -> Result<Value> {
         if v["ok"] == true {
             return Ok(v);
@@ -150,6 +162,7 @@ impl Slack {
         Err(trouble(cause, self.http.scrub(&text)))
     }
 
+    /// Who the bot is.
     fn me(&self) -> Result<Value> {
         if let Some(me) = self.me.lock().unwrap().clone() {
             return Ok(me);
@@ -159,7 +172,7 @@ impl Slack {
         Ok(me)
     }
 
-    /// The name people see, remembered; the id when Slack won't say.
+    /// The name that people see for an account, or its id when Slack does not tell us the name.
     fn name(&self, user: &str) -> String {
         if let Some(n) = self.names.lock().unwrap().get(user) {
             return n.clone();
@@ -175,7 +188,8 @@ impl Slack {
         name
     }
 
-    /// One page of a channel, newest first, of what is older than `before`.
+    /// One page of the posts in a channel that are older than `before`, newest first. The flag tells if there
+    /// are more.
     fn history(&self, channel: &str, before: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
         let limit = limit.to_string();
         let mut v =
@@ -184,7 +198,7 @@ impl Slack {
         Ok((take_messages(&mut v), more))
     }
 
-    /// Replies after `mark`, oldest first.
+    /// The replies in a thread after `mark`, oldest first.
     fn replies(&self, channel: &str, root: &str, mark: &str) -> Result<Vec<Value>> {
         let (mut out, mut cursor) = (vec![], String::new());
         for _ in 0..20 {
@@ -201,7 +215,8 @@ impl Slack {
         Ok(out)
     }
 
-    /// Did an earlier attempt to post this message get through? Its blocks carry its number.
+    /// Look for the post of a board message, after an earlier try with an unknown result. The first block of
+    /// each post carries the id of its message.
     fn find(&self, channel: &str, thread: Option<&str>, id: i64) -> Result<Option<String>> {
         let list = match thread {
             Some(root) => self.replies(channel, root, &format!("{}.000000", now() - 86400))?,
@@ -215,8 +230,9 @@ impl Slack {
             .map(|m| str_of(m, "ts").to_string()))
     }
 
+    /// Translate a post. Returns `None` when no person typed it.
     fn inbound(&self, m: &Value, thread: Option<&str>) -> Result<Option<Inbound>> {
-        // Only what a person typed: no bots (us included), no joins, topics or deletions.
+        // Skip the posts of bots, which include our own, and notices such as "Ada joined the channel".
         let person = matches!(str_of(m, "subtype"), "" | "file_share" | "thread_broadcast" | "me_message");
         let me = self.me()?;
         let user = str_of(m, "user");
@@ -229,7 +245,7 @@ impl Slack {
             let name = [str_of(f, "title"), str_of(f, "name"), "a file"].into_iter().find(|n| !n.is_empty());
             text.push_str(&format!("\n📎 {}", name.unwrap_or_default()));
         }
-        // "Also send to channel" puts a reply among the top-level posts.
+        // A reply with "Also send to channel" is in the channel too. `thread_ts` tells its thread.
         let parent = Some(str_of(m, "thread_ts")).filter(|t| !t.is_empty() && *t != ts);
         Ok(Some(Inbound {
             external_id: ts.to_string(),
@@ -242,7 +258,8 @@ impl Slack {
         }))
     }
 
-    /// Older threads we may look into now: about 24 a minute, well inside the 50 allowed.
+    /// How many older threads we may look into now. We earn one look every 2.5 seconds and can save up to 6.
+    /// That makes about 24 per minute, and Slack allows 50.
     fn looks(&self) -> usize {
         let mut looks = self.looks.lock().unwrap();
         let earned = if self.gap.is_zero() { 6.0 } else { looks.1.elapsed().as_secs_f64() / 2.5 };
@@ -250,8 +267,8 @@ impl Slack {
         looks.0 as usize
     }
 
-    /// Everything newer than `since`, newest first, with at least the newest page. `None`
-    /// while there is more to read than one call should.
+    /// Everything after `since`, newest first, and always the whole newest page. Returns `None` when there
+    /// is too much to read in one call. The next call then continues from the backlog.
     fn catch_up(&self, channel: &str, since: &str) -> Result<Option<Vec<Value>>> {
         let stored = self.backlog.lock().unwrap().remove(channel).filter(|b| b.since == since);
         let mut b = stored.unwrap_or_else(|| Backlog { since: since.to_string(), ..Backlog::default() });
@@ -355,7 +372,7 @@ impl Connector for Slack {
                 .iter()
                 .any(|c| e.to_string().ends_with(c))
         {
-            // Someone deleted the thread's first message: better in the channel than nowhere.
+            // Somebody deleted the first post of the thread, so post in the channel itself.
             body.as_object_mut().map(|b| b.remove("thread_ts"));
             sent = self.send("chat.postMessage", &bucket, body);
         }
@@ -364,7 +381,7 @@ impl Connector for Slack {
     }
 
     fn edit(&self, channel: &str, external_id: &str, card: &Card) -> Result<()> {
-        // Slack wants a new block_id when a message changes.
+        // Slack's documentation asks for a new block_id when a post changes.
         let mut body = render(card, &format!("agentboard-{}-{}", card.id, now()));
         body["channel"] = channel.into();
         body["ts"] = external_id.into();
@@ -385,7 +402,7 @@ impl Connector for Slack {
 
     fn poll(&self, channel: &str, cursor: &str, watch: &[String]) -> Result<(Vec<Inbound>, String)> {
         let Ok(mut cur) = serde_json::from_str::<Cursor>(cursor) else {
-            // First look: everything there is already old, replies included.
+            // This is the first look at the channel. Everything in it counts as seen, also the replies.
             let (page, _) = self.history(channel, "", PAGE)?;
             let seen = page.iter().flat_map(|m| [str_of(m, "ts"), str_of(m, "latest_reply")]).max().unwrap_or("");
             let seen = if seen.is_empty() { "0" } else { seen };
@@ -409,7 +426,8 @@ impl Connector for Slack {
                 }
             }
         }
-        // Threads with a reply first, oldest reply first; then the ones we have to ask about.
+        // First the threads that have a new reply, oldest reply first. Then a few of the watched threads that
+        // are not on this page. We have to ask Slack about each of those, so they take turns.
         due.sort_by_key(|(_, latest)| *latest);
         let quiet: Vec<&str> = watch.iter().map(String::as_str).filter(|t| !on_page.contains(t)).collect();
         if !quiet.is_empty() {
@@ -429,12 +447,13 @@ impl Connector for Slack {
                     }
                     list.last().map(|m| str_of(m, "ts").to_string())
                 }
-                // The thread is gone. Anything else: keep what we have, and this thread
-                // comes up again next time because its mark has not moved.
+                // The thread is gone, so don't ask again. After any other error, stop here and keep what we
+                // found. The mark of this thread stays the same, so the next call tries it again.
                 Err(e) if super::cause(&e) == Cause::Refused => Some(latest.to_string()),
                 Err(_) => break,
             };
-            // A reply deleted before we saw it: stop asking, once it can't be a delay.
+            // Slack announced a reply but does not return it. After a minute this is no delay: somebody
+            // deleted the reply. Count it as seen, so that we stop asking.
             let gone = Some(latest.to_string()).filter(|l| !l.is_empty() && now() - seconds(l) > 60);
             if let Some(seen) = new.or(gone).filter(|s| *s > mark) {
                 cur.marks.insert(root.to_string(), seen);
@@ -444,7 +463,7 @@ impl Connector for Slack {
             cur.ts = newest.to_string();
         }
         cur.prune();
-        // A reply also sent to the channel is found twice.
+        // We find a reply twice if its writer also sent it to the channel.
         found.sort_by(|a, b| a.external_id.cmp(&b.external_id));
         found.dedup_by(|a, b| a.external_id == b.external_id);
         Ok((found, serde_json::to_string(&cur)?))
@@ -453,7 +472,7 @@ impl Connector for Slack {
 
 // --- Markup -----------------------------------------------------------------------------
 
-/// The `text` (for notifications) and `blocks` of a card.
+/// A card as the JSON of a post. Slack shows `blocks` in the channel and `text` in notifications.
 fn render(card: &Card, block_id: &str) -> Value {
     let pings: Vec<String> = card.mentions.iter().map(|u| format!("<@{u}>")).collect();
     let first = [plain(&card.headline), pings.join(" ")].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>();
@@ -466,7 +485,7 @@ fn render(card: &Card, block_id: &str) -> Value {
     let body = mrkdwn(&body);
     let mut sections = vec![];
     if card.subject.is_empty() {
-        // A notice: the mention and the sentence on one line.
+        // This is a notice. Put the mention and the sentence on one line.
         sections.push(format!("{head} {body}").trim().to_string());
     } else {
         sections.push(head);
@@ -505,12 +524,14 @@ fn render(card: &Card, block_id: &str) -> Value {
     json!({"text": escape(&cut(&short.join(": "), 300, |_| 1).0), "blocks": blocks})
 }
 
-/// Text that must reach Slack as typed. `<!channel>` or `<@U…>` in it can ping nobody.
+/// Escape the characters that start Slack's own markup. So a `<!channel>` or `<@U…>` in a text pings
+/// nobody.
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Plain text for a mrkdwn field: escaped, with its links made to work.
+/// Plain text for a field with Slack's markup, with links that work. This drops each `*`, because Slack has
+/// no escape for it and we put some of these texts in bold.
 fn plain(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -524,23 +545,24 @@ fn plain(s: &str) -> String {
     out + &escape(rest).replace('*', "")
 }
 
+/// Where the first URL in `s` starts.
 fn find_url(s: &str) -> Option<usize> {
     [s.find("https://"), s.find("http://")].into_iter().flatten().min()
 }
 
-/// How much of `s`, which starts with a URL, belongs to it.
+/// The length of the URL at the start of `s`. Punctuation at the end belongs to the sentence around it.
 fn url_len(s: &str) -> usize {
     let end = s.find(|c: char| c.is_whitespace() || "<>\"|`".contains(c)).unwrap_or(s.len());
     let url = s[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*', '_']);
     if url.ends_with(')') && !url.contains('(') { url.len() - 1 } else { url.len() }
 }
 
-/// An address inside `<…|…>`.
+/// Escape a URL for use inside `<…|…>`.
 fn address(url: &str) -> String {
     url.replace('&', "&amp;").replace('<', "%3C").replace('>', "%3E").replace('|', "%7C").replace(' ', "%20")
 }
 
-/// Markdown to Slack's own markup.
+/// Translate Markdown to Slack's own markup, which Slack calls mrkdwn.
 pub(super) fn mrkdwn(md: &str) -> String {
     let mut out: Vec<String> = vec![];
     let mut fenced = false;
@@ -579,12 +601,13 @@ pub(super) fn mrkdwn(md: &str) -> String {
     out.join("\n")
 }
 
+/// Translate the markup inside one line: links, code, bold and the like.
 fn inline(s: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while let Some(c) = s[i..].chars().next() {
         let rest = &s[i..];
-        // `[label](address)`; an image becomes a link to it
+        // `[label](address)`. An image becomes a link to the image.
         let link = rest.strip_prefix('!').filter(|r| r.starts_with('[')).unwrap_or(rest);
         if link.starts_with('[')
             && let Some((label, url, len)) = md_link(link)
@@ -620,7 +643,7 @@ fn inline(s: &str) -> String {
             .filter(|(md, _)| rest.starts_with(md))
             .find_map(|(md, mark)| Some((md, mark, enclosed(rest, md)?)));
         if let Some((md, mark, inner)) = pair
-            // snake__case and 2*3*4 are not emphasis
+            // A mark after a letter or digit is no emphasis, as in snake__case and 2*3*4.
             && !s[..i].chars().next_back().is_some_and(char::is_alphanumeric)
         {
             out.push_str(&format!("{mark}{}{mark}", inline(inner)));
@@ -640,7 +663,8 @@ fn inline(s: &str) -> String {
     out
 }
 
-/// What stands between `mark` at the start of `s` and the next one, if it reads as emphasis.
+/// The text between the `mark` at the start of `s` and the next one. Returns `None` when it is no emphasis,
+/// which can't start or end with a space.
 fn enclosed<'a>(s: &'a str, mark: &str) -> Option<&'a str> {
     let rest = &s[mark.len()..];
     let end = rest.find(mark)?;
@@ -649,7 +673,7 @@ fn enclosed<'a>(s: &'a str, mark: &str) -> Option<&'a str> {
     fits.then_some(inner)
 }
 
-/// `[label](url)` at the start of `s`: label, url, length.
+/// Read `[label](url)` at the start of `s`. Returns the label, the URL and the length of the whole.
 fn md_link(s: &str) -> Option<(&str, &str, usize)> {
     let close = s.find("](")?;
     let label = &s[1..close];
@@ -671,8 +695,8 @@ fn md_link(s: &str) -> Option<(&str, &str, usize)> {
     None
 }
 
-/// Cut into pieces of at most `max` characters, at line breaks where possible, closing and
-/// reopening a code block that spans two pieces.
+/// Cut a text into pieces of at most `max` characters, at line breaks where possible. If a code block
+/// spans two pieces, this closes it in the first and opens it again in the second.
 fn split(text: &str, max: usize) -> Vec<String> {
     let (mut out, mut piece, mut count, mut fenced) = (vec![], String::new(), 0, false);
     for line in text.lines() {
@@ -702,10 +726,12 @@ fn split(text: &str, max: usize) -> Vec<String> {
     out.iter().map(|p| p.trim_end().to_string()).filter(|p| !p.trim().is_empty()).collect()
 }
 
-/// Slack's markup back to Markdown, and the accounts it mentions. Mentions of `me` go away.
+/// Translate Slack's markup back to Markdown. Also returns the accounts that it mentions. Mentions of `me`,
+/// the bot, disappear from the text.
 pub(super) fn undo_mrkdwn(s: &str, me: &str, name: &dyn Fn(&str) -> String) -> (String, Vec<String>) {
     let (mut out, mut mentions, mut i) = (String::new(), vec![], 0);
     let (mut fenced, mut code) = (false, false);
+    // Where a `*` or `~` closes an emphasis that we opened.
     let mut closers: Vec<usize> = vec![];
     while let Some(c) = s[i..].chars().next() {
         let rest = &s[i..];

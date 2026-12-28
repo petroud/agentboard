@@ -1,4 +1,8 @@
-//! Embeds every file of `ui/` in the binary.
+//! Puts every file of `ui/` into the binary, so that the program is one file.
+//!
+//! This writes `ui.rs`, a list of (name, bytes), and `src/server.rs` includes it. If there is no `ui/`
+//! folder, the list is empty. The build still works, but the program has no web UI.
+
 use std::fmt::Write;
 
 fn main() {

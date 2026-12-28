@@ -1,5 +1,5 @@
-//! OpenAI Codex: hooks in `~/.codex/hooks.json` (or `config.toml`, where that already has
-//! some), a few lines in `~/.codex/AGENTS.md` and a skill.
+//! OpenAI Codex: hooks in `~/.codex/hooks.json`, a few lines in `~/.codex/AGENTS.md` and a skill. If
+//! `config.toml` already has hooks, ours go there.
 //! <https://learn.chatgpt.com/docs/hooks>
 
 use std::path::{Path, PathBuf};
@@ -30,8 +30,8 @@ pub const AGENT: Agent = Agent {
     finds_agentboard: false,
 };
 
-/// The board is outside the folders that Codex lets commands write to. Setup doesn't change
-/// what Codex allows; docs/agents.md has a rule for people who want that.
+/// The board is outside the folders where Codex lets commands write. Setup does not change what Codex allows.
+/// docs/agents.md has a rule for people who want that.
 const SANDBOX: &str = "\nYour sandbox keeps commands away from the board. If `agentboard` can't open or reach it, ask to run that command outside the sandbox.\n";
 
 const APPROVE: &str =
@@ -47,10 +47,11 @@ fn skill(o: &Options) -> PathBuf {
     o.home.join(".agents").join("skills").join("agentboard").join("SKILL.md")
 }
 
-/// The command never changes across updates: Codex asks again for one that does.
+/// Our hooks, by event. The command must stay the same after an update, because Codex asks the person to
+/// approve a changed one again.
 fn hooks(o: &Options) -> Vec<(&'static str, Value)> {
     let command = groups::shell(&o.binary, "hook codex");
-    // Codex allows SessionEnd three seconds at most.
+    // Codex gives SessionEnd three seconds at most.
     [("SessionStart", 30), ("UserPromptSubmit", 15), ("PostToolUse", 10), ("Stop", 15), ("SessionEnd", 3)]
         .map(|(event, timeout)| (event, json!({"type": "command", "command": command, "timeout": timeout})))
         .to_vec()
@@ -64,7 +65,7 @@ fn read_toml(path: &Path) -> Result<Option<(String, DocumentMut)>> {
     Ok(Some((text, doc)))
 }
 
-/// `[hooks]` in the same shape as in hooks.json. `state` is Codex's own record of approvals.
+/// `[hooks]` of config.toml in the shape of hooks.json. This skips `state`, where Codex saves the approvals.
 fn toml_hooks(doc: &DocumentMut) -> Value {
     let mut out = serde_json::Map::new();
     for (event, item) in doc.get("hooks").and_then(Item::as_table_like).into_iter().flat_map(|t| t.iter()) {
@@ -99,7 +100,8 @@ fn to_json(item: &Item) -> Value {
     }
 }
 
-/// Codex reads both files but warns when both have hooks, so ours join what is there.
+/// Whether our hooks belong in config.toml. Codex reads both files, but it warns when both have hooks. So ours
+/// go where the person already has some.
 fn in_toml(o: &Options) -> Result<bool> {
     let json = read_json(&hooks_json(o))?.map(|d| d.value()).unwrap_or_default();
     let has_events = |v: &Value| v["hooks"].as_object().is_some_and(|h| !h.is_empty());
@@ -108,7 +110,7 @@ fn in_toml(o: &Options) -> Result<bool> {
     if groups::present(&json, AGENT.id) || groups::present(&toml, AGENT.id) {
         return Ok(groups::present(&toml, AGENT.id));
     }
-    // `hooks = { … }` on one line can't be added to without rewriting it.
+    // We can't add to an inline table, `hooks = { … }`, without a rewrite of that line. So those stay as they are.
     let tables = doc
         .get("hooks")
         .and_then(Item::as_table)
@@ -156,7 +158,7 @@ fn install_toml(plan: &mut Plan, o: &Options) -> Result<()> {
             handlers.iter_mut().find(|h| groups::ours(&to_json(&Item::Table((*h).clone())), AGENT.id))
         });
         if let Some(h) = mine {
-            // Untouched when it already says the same: that keeps the file as it is.
+            // Set only what differs, so that the rest of the file stays byte by byte the same.
             if h.get("command").and_then(Item::as_str) != Some(command) {
                 h["command"] = value(command);
             }
@@ -239,8 +241,8 @@ fn problems(o: &Options) -> Vec<String> {
     out
 }
 
-/// How many of our hooks Codex has no approval for. It keeps them in config.toml, by file,
-/// event and position.
+/// How many of our hooks still need the person's approval. Codex saves approvals in config.toml, by file, event
+/// and position.
 fn unapproved(o: &Options, config: &Value) -> Option<usize> {
     let json = in_toml(o).ok().filter(|t| !t).is_some();
     let path = if json { hooks_json(o) } else { config_toml(o) };
@@ -265,8 +267,8 @@ fn unapproved(o: &Options, config: &Value) -> Option<usize> {
 }
 
 fn read_call(v: &Value, wait: bool) -> Option<Call> {
-    // Subagents use the session id of the session that started them, but it is that one's
-    // messages they would take away.
+    // Ignore subagents. They have the session id of the session that started them, and a message that a
+    // subagent reads would not reach that session.
     if wait || !text(v, "agent_id").is_empty() {
         return None;
     }
@@ -274,7 +276,7 @@ fn read_call(v: &Value, wait: bool) -> Option<Call> {
         "SessionStart" => Event::Start,
         "UserPromptSubmit" => Event::Prompt,
         "PostToolUse" => Event::Tool,
-        // Kept going by a hook already: let it finish, or it could go on forever.
+        // If a hook already kept this turn going, let it end. Otherwise it could go on forever.
         "Stop" if v["stop_hook_active"] != true => Event::Idle,
         "SessionEnd" => Event::End,
         _ => return None,

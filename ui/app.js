@@ -1,4 +1,10 @@
-// Shell: session, routing, live updates, the rail and the keyboard.
+// The start of the web UI: sign-in, routes, live updates, the rail at the side and the keyboard.
+//
+// Each view is a module with `load(app)`, which gets its data, and `render(data, app)`, which returns its nodes.
+// `after(app)` runs after each render and `leave(app)` runs when the reader opens another view. Both are optional.
+//
+// When something changes on the board, `refresh` loads the data of the view again and renders the whole page.
+// `morph` then changes only what is different.
 import { $, h, op, request, morph, onLeave, onUnauthorized, page, icon, mark, logo, avatar, agentName, clock, toast, fail, act, modal, drafts, closeMenus, wide, twoPane } from './lib.js';
 import * as board from './board.js';
 import * as talk from './talk.js';
@@ -7,10 +13,13 @@ import * as rules from './rules.js';
 import * as setup from './setup.js';
 import { loginScreen, joinScreen } from './auth.js';
 
+// `__proto__: null` makes a name such as "constructor" in the address find nothing.
 const VIEWS = { __proto__: null, board, talk, activity, rules, setup };
 const NAV = [['board', 'Board', '#/', 'b'], ['talk', 'Talk', '#/talk', 't'], ['activity', 'Activity', '#/activity', 'a'], ['rules', 'Rules', '#/rules', 'r'], ['setup', 'Setup', '#/setup/projects', 's']];
+// Reads or writes local storage. A private window can refuse it, so an error counts as "nothing there".
 const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
 
+/** The state of the page. Every view gets it. `sheet` is the panel with projects and people on a small screen. */
 export const app = {
   me: null, status: null, data: null, route: { view: 'board' },
   project: store('agentboard.project') || null,
@@ -40,6 +49,7 @@ function setProject(id) {
 
 // ---- data ----
 let sequence = 0;
+/** Loads the data again and renders. If a newer refresh started meanwhile, this drops its own answer. */
 async function refresh() {
   if (!app.me) return;
   const seq = ++sequence;
@@ -60,6 +70,7 @@ async function refresh() {
   render();
 }
 
+/** Tells screen readers about a new question for this person. */
 function announceWaiting(waiting) {
   if (!app.status) return;
   const known = new Set((app.status.waiting || []).map(m => m.id));
@@ -147,6 +158,7 @@ function render() {
       ? h('div.empty', h('h3', 'The board did not answer'), h('p', app.failed.message), h('button.btn', { type: 'button', onclick: refresh }, 'Try again'))
       : h('p.boot', 'Loading…'));
   const side = rail();
+  // On a narrow screen an opened ticket covers the page, so the keyboard must not reach what is below it.
   side.inert = !!(app.route.claim && app.data?.open) && !wide.matches;
   const next = h('div.shell', { 'data-key': 'shell' }, side, h('main', { id: 'main', tabindex: '-1' }, view));
   const root = $('#app');
@@ -155,7 +167,7 @@ function render() {
   VIEWS[app.route.view].after?.(app);
 }
 
-// A ticket that was just finished is stamped, then folds away.
+// When somebody finishes a task, its ticket gets a stamp and fades out. Then this removes it.
 onLeave(el => {
   if (!el.classList.contains('ticket') || !app.data?.finished?.has(Number(el.dataset.claim))) return false;
   el._leaving = true;
@@ -169,6 +181,7 @@ onLeave(el => {
 
 // ---- live updates ----
 let timer;
+// Several changes often come together, so wait a moment and refresh once.
 const soon = () => { clearTimeout(timer); timer = setTimeout(refresh, 200); };
 function listen() {
   app.stream?.close();
@@ -177,13 +190,15 @@ function listen() {
   es.onopen = () => { if (!app.live) { app.live = true; soon(); render(); } };
   es.onerror = () => {
     if (app.live) { app.live = false; render(); }
-    // A refused stream is not retried by the browser; ask again, which also finds an ended sign-in.
+    // The browser does not try again after the board refused a stream, so do it here. If the sign-in ended, the
+    // refresh finds that out.
     if (es.readyState === EventSource.CLOSED) setTimeout(() => { if (app.stream === es) { listen(); refresh(); } }, 5000);
   };
   app.stream = es;
 }
 
 // ---- session ----
+/** Forgets everything about the person and shows the sign-in screen. */
 function signedOut() {
   app.stream?.close();
   app.me = app.status = app.data = app.stream = null;
@@ -195,8 +210,8 @@ function signedOut() {
 }
 onUnauthorized(() => { if (app.me) signedOut(); });
 
-// `agentboard open` signs in through a link that ends in #/in/<proof>. Any site can send the browser
-// to such an address, so a proof the board doesn't accept must not replace one that works.
+// `agentboard open` signs a person in through a link that ends in #/in/<proof>. Any website can send the browser to
+// such an address. So if the board does not accept the proof, we go back to the one that we had.
 let offered = location.hash.match(/^#\/in\/(\w+)$/)?.[1];
 if (offered) history.replaceState(null, '', '/');
 async function whoAmI() {
@@ -212,6 +227,7 @@ async function whoAmI() {
   }
 }
 
+/** Finds out who is signed in, then shows the board or the sign-in screen. */
 async function start() {
   try {
     app.me = await whoAmI();
@@ -226,6 +242,7 @@ async function start() {
   route();
 }
 
+/** Shows the view that the address names. */
 function route() {
   if (!app.me) return;
   const prev = app.route;
@@ -248,7 +265,7 @@ function help() {
   const rows = [['c', 'Claim a task'], ['n', 'New message'], ['g then b', 'Board'], ['g then t', 'Talk'], ['g then a', 'Activity'], ['g then r', 'Rules'], ['g then s', 'Setup'], ['/', 'Filter this view'], ['Ctrl or Cmd + Enter', 'Send'], ['Esc', 'Close'], ['?', 'This list']];
   modal('Keyboard shortcuts', () => h('dl.keys', rows.map(([k, v]) => h('div', h('dt', h('kbd', k)), h('dd', v)))));
 }
-let pending = 0;
+let pending = 0; // when the person pressed g, which starts a shortcut of two keys
 document.addEventListener('keydown', e => {
   if (!app.me || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'Escape') {
@@ -273,6 +290,7 @@ document.addEventListener('keydown', e => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && app.me) refresh(); });
 window.addEventListener('hashchange', route);
 [wide, twoPane].forEach(q => q.addEventListener('change', () => { if (app.me) refresh(); }));
+// Render again every 30 seconds, because texts such as "5 min" change with time.
 setInterval(() => { if (app.me && !document.hidden && app.data) render(); }, 30000);
 $('.skip').addEventListener('click', e => { e.preventDefault(); $('#main')?.focus(); });
 

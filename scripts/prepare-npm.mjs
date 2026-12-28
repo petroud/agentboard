@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Puts what only a release has into npm/: checksums.json (made from SHA256SUMS) and the LICENSE.
+// Adds the files that only a release needs to npm/: checksums.json, which it makes from SHA256SUMS, and LICENSE.
 //   node scripts/prepare-npm.mjs path/to/SHA256SUMS
 //   node scripts/prepare-npm.mjs --check      (npm runs this before it publishes)
 import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';

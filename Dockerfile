@@ -4,7 +4,7 @@
 #   docker build --build-arg BINARY=prebuilt .                   uses the release archives in dist/
 #   docker run -p 127.0.0.1:2627:2627 -v agentboard:/data ghcr.io/petroud/agentboard --url http://localhost:2627
 #
-# To listen on another port, set AGENTBOARD_PORT rather than --port: the health check reads it too.
+# To listen on another port, set AGENTBOARD_PORT. Don't use --port, because the health check reads only the variable.
 
 ARG BINARY=source
 
@@ -14,7 +14,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
 	cargo build --release --locked && install -D target/release/agentboard /out/agentboard && mkdir /out/data
 
-# Runs on the building machine, whatever the image is for, so no emulation is needed.
+# This stage always runs on the CPU of the build machine. So a build for another CPU needs no emulation.
 FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS prebuilt
 ARG TARGETARCH
 COPY dist/agentboard-*-unknown-linux-musl.tar.gz /

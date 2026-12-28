@@ -1,8 +1,8 @@
 #!/bin/sh
 # scripts/bump.sh [--dry-run] X.Y.Z
-# Sets the version in Cargo.toml, Cargo.lock, npm/package.json and the plugin, and turns the "Unreleased"
-# section of CHANGELOG.md into X.Y.Z with today's date. A pre-release (X.Y.Z-rc.1) leaves the
-# changelog alone. Shows the changes; with --dry-run it changes nothing.
+# Sets the version in Cargo.toml, Cargo.lock, npm/package.json and the plugin. It also turns the "Unreleased"
+# section of CHANGELOG.md into X.Y.Z with today's date. For a pre-release (X.Y.Z-rc.1), the changelog stays
+# the same. The script shows the changes. With --dry-run, it shows them and changes nothing.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -38,11 +38,11 @@ case "$version" in
 *-*) cp CHANGELOG.md "$temp/CHANGELOG.md" ;;
 *)
 	if grep -qF "## [$version]" CHANGELOG.md; then
-		# Written by hand: only the date may be missing.
+		# Somebody already wrote the section for this version. Set only its date.
 		awk -v v="$version" -v h="$heading" '$0 == "## [" v "]" { $0 = h } { print }' CHANGELOG.md >"$temp/CHANGELOG.md"
 	else
 		grep -q '^## \[Unreleased\]' CHANGELOG.md || fail 'CHANGELOG.md has no "## [Unreleased]" heading'
-		# The new heading, and the links at the end: [Unreleased]: …/compare/vOLD...HEAD
+		# Add the new heading. Then change the links at the end: [Unreleased]: …/compare/vOLD...HEAD
 		awk -v v="$version" -v h="$heading" '
 			!done && /^## \[Unreleased\]/ { print; print "\n" h; done = 1; next }
 			/^\[Unreleased\]: .*\/compare\/v.*\.\.\.HEAD$/ {

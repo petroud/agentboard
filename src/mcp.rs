@@ -1,31 +1,42 @@
-//! The board as an MCP server: `agentboard mcp` over stdio, and `/mcp` on a hub for agents that
-//! run elsewhere (cloud sessions). Both answer through [`answer`].
+//! The board as an MCP server. It has two forms. `agentboard mcp` is for agents on this machine and uses
+//! stdio. `/mcp` in `src/server.rs` is for agents on other machines. Both answer through [`answer`], and each
+//! has its own [`Host`].
+//!
+//! An MCP server can't send a message to an agent by itself. So the answer of every tool also contains the
+//! new messages, and the `wait` tool waits for the next one.
 
 use serde_json::{Value, json};
 
 use crate::core::{OpError, OpResult, text};
 use crate::render;
 
+/// The versions of MCP that we support, newest first. If a client asks for another version, we offer the
+/// newest.
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BRIEFING: &str = include_str!("../assets/rules/agent.md");
-/// How long `wait` may hold a call open, below the usual timeouts of clients and proxies.
+/// The most seconds that one call of `wait` takes. Many clients and proxies stop a call after a minute.
 const MAX_WAIT: u64 = 50;
 
-/// What the tools need from their surroundings.
+/// What the tools need from the program that runs them.
 pub trait Host {
+    /// Run an operation on the board as this agent.
     fn call(&self, op: &str, params: Value) -> OpResult;
+    /// The person the agent works for.
     fn person(&self) -> String;
-    /// The client said who it is: start its session.
+    /// The client told us which agent it is, so start its session.
     fn begin(&mut self, client: &str);
+    /// The repo where the agent works. It applies to tasks that the agent names without a repo.
     fn repo(&self) -> Option<String>;
 }
 
+/// One entry of `tools/list`.
 fn tool(name: &str, about: &str, props: Value, required: &[&str], read_only: bool) -> Value {
     json!({"name": name, "description": about,
         "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
         "annotations": {"readOnlyHint": read_only, "destructiveHint": false, "openWorldHint": false}})
 }
 
+/// The tools. An agent knows only these descriptions of them. [`run`] does the work.
 fn tools() -> Value {
     let task = json!({"type": "string", "description": "repo#123 for an issue, or repo/short-name"});
     let text = |d: &str| json!({"type": "string", "description": d});
@@ -110,7 +121,7 @@ fn tools() -> Value {
     ])
 }
 
-/// One JSON-RPC message in, one answer out (`None` for notifications).
+/// Answer one JSON-RPC message. Returns `None` for a notification, and for an answer from the client.
 pub fn answer(host: &mut dyn Host, msg: &Value) -> Option<Value> {
     let id = msg.get("id").filter(|i| !i.is_null()).cloned();
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -122,7 +133,7 @@ pub fn answer(host: &mut dyn Host, msg: &Value) -> Option<Value> {
             None
         };
     };
-    id.as_ref()?; // notifications need no answer
+    id.as_ref()?; // a message without an id is a notification, so it gets no answer
     match method {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or("");
@@ -150,7 +161,7 @@ pub fn answer(host: &mut dyn Host, msg: &Value) -> Option<Value> {
                 Err(e) if e.code == "unknown_tool" => return fail(-32602, e.message),
                 Err(e) => (explain(&e), true),
             };
-            // Any answer also brings what is new, as the hooks do for local agents.
+            // Add the new messages, also after an error. Other agents get them from their hooks.
             let news = if matches!(name, "inbox" | "wait") { None } else { inbox(host, false) };
             let text = match news {
                 Some(news) => format!("{text}\n\n{news}"),
@@ -162,18 +173,19 @@ pub fn answer(host: &mut dyn Host, msg: &Value) -> Option<Value> {
     }
 }
 
-/// How long a `wait` call may take. The hub waits by itself and then asks with 0.
+/// How long a call of `wait` may take. A hub waits by itself first and then calls the tool with 0.
 fn wait_time(args: &Value) -> std::time::Duration {
     std::time::Duration::from_secs(args["seconds"].as_u64().unwrap_or(MAX_WAIT).min(MAX_WAIT))
 }
 
-/// When this message is a call of `wait`: for how long.
+/// The time that this message wants to wait, if it is a call of `wait`.
 pub fn waits(msg: &Value) -> Option<std::time::Duration> {
     let p = &msg["params"];
     (msg["method"] == "tools/call" && p["name"] == "wait" && msg["id"] != Value::Null)
         .then(|| wait_time(&p["arguments"]))
 }
 
+/// The agent, from the name that its MCP client gives, such as `claude-code`.
 fn agent_name(client: &str) -> String {
     let c = client.to_lowercase();
     for (needle, name) in
@@ -186,6 +198,7 @@ fn agent_name(client: &str) -> String {
     text::agent(&c)
 }
 
+/// An error in the form that the agent reads. If a task is taken, this also shows its claim.
 fn explain(e: &OpError) -> String {
     match (e.code, &e.data) {
         ("taken", Some(c)) => format!(
@@ -197,17 +210,19 @@ fn explain(e: &OpError) -> String {
     }
 }
 
+/// New messages, fenced and labelled. After this, they count as read.
 fn inbox(host: &dyn Host, idle: bool) -> Option<String> {
     let list = host.call("inbox", json!({"idle": idle})).ok()?;
     let list = list.as_array().filter(|l| !l.is_empty())?;
     Some(as_tools(&render::for_agent(list, &host.person())))
 }
 
-/// The hints name our tools instead of commands.
+/// Change the hints in a message from commands to tools, because an agent over MCP uses tools.
 fn as_tools(text: &str) -> String {
     text.replace("agentboard send --re ", "send with re=").replace("agentboard show ", "show ")
 }
 
+/// The `task` argument as parameters for the board. If the task has no repo, this adds the repo of the agent.
 fn task(host: &dyn Host, args: &Value) -> OpResult {
     let raw = args["task"].as_str().unwrap_or("");
     let (repo, task) = text::parse_key(raw);
@@ -217,6 +232,7 @@ fn task(host: &dyn Host, args: &Value) -> OpResult {
     }
 }
 
+/// Run a tool and return the text that the agent reads.
 fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
     let with_task = |extra: &[&str]| -> OpResult {
         let mut p = task(host, args)?;
@@ -311,6 +327,7 @@ fn run(host: &mut dyn Host, name: &str, args: &Value) -> OpResult<String> {
 
 // --- stdio ------------------------------------------------------------------------------
 
+/// An agent on this machine that uses stdin and stdout.
 struct Stdio {
     client: crate::client::Client,
     repo: Option<String>,
@@ -332,6 +349,7 @@ impl Host for Stdio {
     }
 }
 
+/// `agentboard mcp`. It reads one JSON message per line until stdin closes. Each run is one session.
 pub fn stdio() -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
     let mut client = crate::client::Client::open_as(crate::core::Kind::Agent, std::time::Duration::from_secs(20))?;

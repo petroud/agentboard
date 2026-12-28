@@ -13,6 +13,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <div id="app"><p class="boot">Opening the board…</p></div>
+<!-- app.js fills #app. #toasts and #announce are outside it, so that a render never removes them. -->
 <div id="toasts" role="status" aria-live="polite"></div>
 <div id="announce" class="sr" aria-live="polite"></div>
 <noscript><p class="boot">Agent Board needs JavaScript.</p></noscript>

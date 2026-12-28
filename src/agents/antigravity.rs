@@ -17,7 +17,7 @@ pub const AGENT: Agent = Agent {
     id: "antigravity",
     name: "Antigravity",
     command: "agy",
-    // ~/.gemini alone could also be from Gemini CLI.
+    // Don't look for ~/.gemini alone, because Gemini CLI has the same folder.
     folders: |o| vec![o.home.join(".gemini").join("config"), o.home.join(".gemini").join("antigravity")],
     install,
     uninstall,
@@ -31,7 +31,7 @@ pub const AGENT: Agent = Agent {
     finds_agentboard: false,
 };
 
-/// Hooks are grouped by whoever added them; this group is ours.
+/// The name of our group. In this file, every tool that adds hooks has a group of its own.
 const OURS: &str = "agentboard";
 
 fn hooks_json(o: &Options) -> PathBuf {
@@ -96,13 +96,13 @@ fn installed(o: &Options) -> bool {
 fn read(v: &Value, wait: bool) -> Option<Call> {
     let session = text(v, "conversationId");
     let root = text(v, "rootConversationId");
-    // A subagent would take messages away from the session a person sees.
+    // Ignore subagents. A message that a subagent reads would not reach the session that the person sees.
     if wait || (!root.is_empty() && root != session) {
         return None;
     }
     let event = match text(v, "hookEventName") {
         "SessionStart" => Event::Start,
-        // Runs before every call of the model: the first one of a turn has the prompt.
+        // Antigravity runs this hook before every call of the model. The first call of a turn has the prompt.
         "PreInvocation" if v["invocationNum"].as_i64().unwrap_or(0) == 0 => Event::Prompt,
         "PreInvocation" => Event::Tool,
         "Stop" if v["continuationActive"] != true && !gave_up(text(v, "terminationReason")) => Event::Idle,
@@ -115,7 +115,7 @@ fn read(v: &Value, wait: bool) -> Option<Call> {
     Some(Call { agent: AGENT.id, event, session: session.into(), cwd: cwd.into(), fresh: event == Event::Start })
 }
 
-/// Turns that ended because someone or something stopped them are not to be kept going.
+/// Whether the person, an error or a limit stopped the turn. Then a message must not start it again.
 fn gave_up(reason: &str) -> bool {
     let reason = reason.rsplit("TERMINATION_REASON_").next().unwrap_or(reason);
     ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"]

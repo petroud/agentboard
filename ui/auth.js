@@ -1,9 +1,10 @@
-// Signing in with a key, and joining from an invite link.
+// The screens for people who are not signed in: sign in with a key, or join with an invite link.
 import { h, request, page, logo, field, copyBlock, act, clock, when } from './lib.js';
 import { agentSetup } from './setup.js';
 
 const gate = (...kids) => h('div.gate', h('main.gatecard', { id: 'main', tabindex: '-1' }, logo(), ...kids));
 
+/** The sign-in screen. It calls `done` after the board accepted the key. */
 export function loginScreen(done) {
   const error = h('p.formerror', { role: 'alert' });
   return gate(
@@ -24,6 +25,7 @@ export function loginScreen(done) {
     h('p.meta', 'On the computer that runs the board, npx @petroud/agentboard open signs you in. Elsewhere, ask someone on the board for an invite link.'));
 }
 
+/** The page behind an invite link. The code comes after the # in the address, so no server log has it. */
 export async function joinScreen(code) {
   let invite;
   try {
@@ -35,7 +37,7 @@ export async function joinScreen(code) {
       h('a.btn', { href: '/' }, 'Go to sign in'));
   }
   const error = h('p.formerror', { role: 'alert' });
-  let handleTouched = false;
+  let handleTouched = false; // until the person types a handle, we suggest one from the name
   return gate(
     h('h1', `Join ${invite.board}`),
     h('p', `${invite.invited_by} invited you as ${invite.role === 'owner' ? 'an owner' : 'a member'}. The invite is good until ${when(invite.expires)}.`),
@@ -66,6 +68,7 @@ export async function joinScreen(code) {
       copyBlock(code)));
 }
 
+/** The new person's key and what to do next. The board never shows this key again. */
 function welcomed({ person, human_token, agent_token }) {
   return gate(
     h('h1', `You’re in, ${person.name}`),

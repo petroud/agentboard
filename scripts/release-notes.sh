@@ -1,7 +1,8 @@
 #!/bin/sh
 # scripts/release-notes.sh X.Y.Z
-# Checks that Cargo.toml, Cargo.lock and npm/package.json all say X.Y.Z, and prints its section
-# of CHANGELOG.md. A pre-release (X.Y.Z-rc.1) uses the section of X.Y.Z, or else "Unreleased".
+# Checks that Cargo.toml, Cargo.lock and npm/package.json all have the version X.Y.Z. Then it prints the
+# section of CHANGELOG.md for that version. For a pre-release (X.Y.Z-rc.1), it prints the section of X.Y.Z. If
+# there is none, it prints "Unreleased".
 set -eu
 cd "$(dirname "$0")/.."
 

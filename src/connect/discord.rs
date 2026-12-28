@@ -1,8 +1,8 @@
-//! Discord, through the REST API (v10) with a bot token (docs/discord.md).
+//! The Discord connector. It uses the REST API (v10) with a bot token. See docs/discord.md.
 //!
-//! A thread started from a message has that message's id, so a board message's external id is
-//! `<message>` in the channel and `<thread>/<message>` inside a thread. Ids are snowflakes:
-//! numbers that grow with time.
+//! The external id of a post is `<post>` in the channel and `<thread>/<post>` in a thread. A thread that
+//! starts from a post has the same id as that post. Discord's ids are "snowflakes": numbers that contain the
+//! time, so a later post has a higher id.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -17,43 +17,52 @@ use crate::core::now;
 
 const API: &str = "https://discord.com/api/v10";
 const MAX_CONTENT: usize = 2000;
-/// Message flag: no link previews.
+/// The flag of a post that turns off link previews.
 const SUPPRESS_EMBEDS: u32 = 1 << 2;
-/// Pages of 100 read per call when catching up.
+/// How many pages of 100 posts one call reads at most.
 const CATCH_UP_PAGES: usize = 8;
-/// Threads archive themselves; a reply just before that is found by looking at those too.
+/// How often to look at archived threads. Discord archives a quiet thread by itself. A reply that came just
+/// before that is no longer in the list of active threads.
 const ARCHIVE_EVERY: Duration = Duration::from_secs(600);
+/// How long to remember the last post that we saw in a thread.
 const MARK_SECS: i64 = 14 * 86400;
-/// 2015-01-01, where snowflakes start counting milliseconds.
+/// 2015-01-01 in Unix time. The time in a snowflake counts milliseconds from here.
 const EPOCH_MS: i64 = 1_420_070_400_000;
 
+// Bits of a permission set.
 const VIEW_CHANNEL: u64 = 1 << 10;
 const SEND_MESSAGES: u64 = 1 << 11;
 const ADMINISTRATOR: u64 = 1 << 3;
-/// Application flags: the message content intent is on (the second one for small bots).
+/// The flags of an app that has the message content intent. Discord uses the second one for bots in fewer
+/// than 100 servers.
 const CONTENT_INTENT: u64 = (1 << 18) | (1 << 19);
 
+/// A connection to Discord as one bot, which can be in several servers.
 pub struct Discord {
     http: Http,
+    /// The account id of the bot.
     me: Mutex<Option<String>>,
     /// Channel → (server, name).
     known: Mutex<HashMap<String, (String, String)>>,
-    /// Channel → when its archived threads were last looked at.
+    /// Channel → when we last looked at its archived threads.
     archive: Mutex<HashMap<String, Instant>>,
 }
 
+/// Where we are in a channel.
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 struct Cursor {
-    /// The newest message seen in the channel itself.
+    /// The newest post that we saw in the channel itself.
     last: u64,
-    /// Messages up to here are taken as seen in threads without a mark.
+    /// In a thread without a mark, we count posts up to here as seen.
     floor: u64,
-    /// Thread → the newest message seen in it.
+    /// Thread → the newest post that we saw in it.
     #[serde(default)]
     marks: BTreeMap<u64, u64>,
 }
 
 impl Cursor {
+    /// Forget old marks, so that the cursor stays small. The floor rises to the newest mark that we forget. So
+    /// the posts before that mark still count as seen.
     fn prune(&mut self) {
         let old = (((now() - MARK_SECS) * 1000 - EPOCH_MS).max(0) as u64) << 22;
         let floor = self.marks.values().copied().filter(|m| *m < old).max().unwrap_or(0);
@@ -66,6 +75,7 @@ fn snowflake(v: &Value) -> u64 {
     v.as_str().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
+/// The Unix time in a snowflake.
 fn seconds(id: u64) -> i64 {
     ((id >> 22) as i64 + EPOCH_MS) / 1000
 }
@@ -76,7 +86,7 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
 
 impl Discord {
     pub fn new(token: &str, base: Option<&str>) -> Discord {
-        // People paste it with the scheme in front.
+        // Some people paste the token with "Bot " in front.
         let token = token.trim().trim_start_matches("Bot ");
         Discord {
             http: Http::new("Discord", base.unwrap_or(API), token, "Bot"),
@@ -90,6 +100,7 @@ impl Discord {
         self.judge(self.http.call(bucket, "GET", path, query, None)?)
     }
 
+    /// Turn an answer into a result. Discord explains an error with a `code` in the body.
     fn judge(&self, a: Answer) -> Result<Value> {
         if (200..300).contains(&a.status) {
             return Ok(a.body);
@@ -103,7 +114,7 @@ impl Discord {
             (_, 50001) | (_, 10003) => {
                 (Cause::Setup, "the bot can't see this channel: give it (or its role) View Channel there".to_string())
             }
-            // About one thread or message, not the channel.
+            // These two concern one thread or one person, so the setup of the channel is fine.
             (_, 160005 | 50083) => (Cause::Refused, "this Discord thread is locked or archived".to_string()),
             (_, 90001) => (Cause::Refused, "this person does not allow the bot's reactions".to_string()),
             (403, _) | (_, 160002) => (
@@ -120,6 +131,7 @@ impl Discord {
         Err(trouble(cause, self.http.scrub(&text)))
     }
 
+    /// The account id of the bot.
     fn me(&self) -> Result<String> {
         if let Some(me) = self.me.lock().unwrap().clone() {
             return Ok(me);
@@ -129,7 +141,7 @@ impl Discord {
         Ok(me)
     }
 
-    /// The server a channel is in, and its name.
+    /// The server that a channel is in, and the name of the channel.
     fn whereabouts(&self, channel: &str) -> Result<(String, String)> {
         if let Some(k) = self.known.lock().unwrap().get(channel) {
             return Ok(k.clone());
@@ -140,8 +152,8 @@ impl Discord {
         Ok(k)
     }
 
-    /// Messages after `after` in a channel or thread, oldest first. Discord returns the
-    /// hundred that come right after it, so this pages forward and can stop anywhere.
+    /// The posts after `after` in a channel or thread, oldest first. Discord returns the 100 posts that
+    /// follow directly. So this reads forward in time and can stop after any page without a gap.
     fn after(&self, channel: &str, after: u64) -> Result<Vec<Value>> {
         let (mut out, mut at) = (vec![], after);
         for _ in 0..CATCH_UP_PAGES {
@@ -149,7 +161,7 @@ impl Discord {
             let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let v = match self.get(&format!("read {channel}"), &format!("/channels/{channel}/messages"), &query) {
                 Ok(v) => v,
-                // What was read so far is complete up to its last message.
+                // The pages that we already have are complete, so use them.
                 Err(_) if !out.is_empty() => break,
                 Err(e) => return Err(e),
             };
@@ -166,14 +178,14 @@ impl Discord {
         Ok(out)
     }
 
-    /// Threads of a channel as (id, newest message).
+    /// The threads of a channel, each with its id and the id of its newest post.
     fn threads(&self, channel: &str) -> Result<Vec<(u64, u64)>> {
         let (guild, _) = self.whereabouts(channel)?;
         let active = self.get(&format!("threads {guild}"), &format!("/guilds/{guild}/threads/active"), &[])?;
         let mut list = active["threads"].as_array().cloned().unwrap_or_default();
         let due = self.archive.lock().unwrap().get(channel).is_none_or(|t| t.elapsed() >= ARCHIVE_EVERY);
         if due {
-            // The hundred archived last; writing in one makes it active again.
+            // Read the 100 threads that Discord archived last. A new post makes a thread active again.
             let path = format!("/channels/{channel}/threads/archived/public");
             let archived = self.get(&format!("archive {channel}"), &path, &[("limit", "100")])?;
             list.extend(archived["threads"].as_array().cloned().unwrap_or_default());
@@ -183,7 +195,8 @@ impl Discord {
         Ok(list.iter().map(|t| (snowflake(&t["id"]), snowflake(&t["last_message_id"]))).collect())
     }
 
-    /// Without the message content intent Discord hands out messages with nothing in them.
+    /// Check that the app has the message content intent. Without it, Discord returns posts without their
+    /// text.
     fn check_intent(&self) -> Result<()> {
         let app = self.get("app", "/applications/@me", &[])?;
         if app["flags"].as_u64().unwrap_or(0) & CONTENT_INTENT != 0 {
@@ -196,8 +209,10 @@ impl Discord {
         ))
     }
 
+    /// Translate a post. Returns `None` when no person typed it.
     fn inbound(&self, m: &Value, thread: Option<u64>) -> Result<Option<Inbound>> {
-        // 0 is a post, 19 a reply. Bots (us included), webhooks, joins and pins are not people.
+        // Type 0 is an ordinary post and 19 is a reply. Skip other types, such as joins and pins, and the posts
+        // of bots, which include our own.
         let person = matches!(m["type"].as_u64(), Some(0 | 19));
         let author = &m["author"];
         if !person || author["bot"] == true || author["system"] == true || m["webhook_id"].is_string() {
@@ -232,12 +247,12 @@ impl Discord {
         }))
     }
 
-    /// Where a message is: the channel or thread it is in, and its id there.
+    /// Split an external id into the channel or thread that holds the post, and the id of the post.
     fn locate<'a>(channel: &'a str, external_id: &'a str) -> (&'a str, &'a str) {
         external_id.split_once('/').unwrap_or((channel, external_id))
     }
 
-    /// Start the thread of a message; fine if it has one.
+    /// Start a thread from a post. If the post already has a thread, that is fine too.
     fn open_thread(&self, channel: &str, message: &str, title: &str) -> Result<()> {
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         let name: String = title.chars().take(90).collect();
@@ -284,7 +299,7 @@ impl Connector for Discord {
             for c in list.as_array().into_iter().flatten() {
                 let may = permissions(base, id, &me, &roles, &c["permission_overwrites"]);
                 let need = VIEW_CHANNEL | SEND_MESSAGES;
-                // 0: text, 5: announcements.
+                // Type 0 is a text channel and 5 is an announcement channel.
                 if matches!(c["type"].as_u64(), Some(0 | 5)) && may & need == need {
                     let server = if guilds.len() > 1 { format!(" ({})", str_of(g, "name")) } else { String::new() };
                     let name = format!("#{}{server}", str_of(c, "name"));
@@ -298,8 +313,8 @@ impl Connector for Discord {
     fn post(&self, channel: &str, thread: Option<&str>, card: &Card) -> Result<String> {
         let mut body = render(card);
         if card.id != 0 {
-            // Discord drops a second message with the same nonce for a few minutes, so a
-            // retry after a lost answer does not post twice.
+            // For a few minutes, Discord drops a second post with the same nonce. So if an answer gets lost and
+            // we try again, there is still only one post.
             let tail = &channel[channel.len().saturating_sub(8)..];
             body["nonce"] = format!("d{}-{tail}", card.id).into();
             body["enforce_nonce"] = true.into();
@@ -311,7 +326,7 @@ impl Connector for Discord {
         let Some(thread) = thread else { return Ok(id(self.judge(send(channel)?)?)) };
         let mut a = send(thread)?;
         if a.status == 404 {
-            // No thread on that message yet: this is its first reply.
+            // That post has no thread yet, because this is its first reply.
             let opened = self.open_thread(channel, thread, &card.thread_title);
             match opened {
                 Ok(()) => a = send(thread)?,
@@ -319,7 +334,7 @@ impl Connector for Discord {
                 Err(_) => {}
             }
             if a.status == 404 {
-                // Someone deleted the message or its thread: better in the channel than nowhere.
+                // Somebody deleted the post or its thread, so post in the channel itself.
                 return Ok(id(self.judge(send(channel)?)?));
             }
         }
@@ -344,7 +359,7 @@ impl Connector for Discord {
 
     fn poll(&self, channel: &str, cursor: &str, _watch: &[String]) -> Result<(Vec<Inbound>, String)> {
         let Ok(mut cur) = serde_json::from_str::<Cursor>(cursor) else {
-            // First look: everything there is already old, threads included.
+            // This is the first look at the channel. Everything in it counts as seen, also in its threads.
             let newest =
                 self.get(&format!("read {channel}"), &format!("/channels/{channel}/messages"), &[("limit", "1")])?;
             let last = snowflake(&newest[0]["id"]);
@@ -366,8 +381,8 @@ impl Connector for Discord {
             }
             let new = match self.after(&thread.to_string(), mark) {
                 Ok(list) => list,
-                // Gone since we asked. Anything else: keep what we have, and this thread
-                // comes up again next time because its mark has not moved.
+                // The thread is gone. After any other error, stop here and keep what we found. The mark of this
+                // thread stays the same, so the next call tries it again.
                 Err(e) if matches!(super::cause(&e), Cause::Refused | Cause::Setup) => continue,
                 Err(_) => break,
             };
@@ -377,7 +392,7 @@ impl Connector for Discord {
                 seen = snowflake(&m["id"]);
             }
             if new.is_empty() && now() - seconds(last) > 60 {
-                seen = last; // its last message was deleted
+                seen = last; // somebody deleted its last post
             }
             if seen > mark {
                 cur.marks.insert(thread, seen);
@@ -389,8 +404,8 @@ impl Connector for Discord {
     }
 }
 
-/// What the bot may do in a channel: its server-wide permissions with the channel's
-/// exceptions applied for everyone, then its roles, then itself.
+/// What the bot may do in a channel. Its permissions in the server come first. Then the channel's
+/// exceptions apply in this order: for everyone, for the bot's roles, for the bot itself.
 fn permissions(base: u64, guild: &str, me: &str, roles: &[&str], overwrites: &Value) -> u64 {
     if base & ADMINISTRATOR != 0 {
         return u64::MAX;
@@ -408,6 +423,7 @@ fn permissions(base: u64, guild: &str, me: &str, roles: &[&str], overwrites: &Va
     may
 }
 
+/// The name that people see for an account.
 fn display(user: &Value) -> String {
     [str_of(user, "global_name"), str_of(user, "username"), str_of(user, "id")]
         .into_iter()
@@ -418,6 +434,7 @@ fn display(user: &Value) -> String {
 
 // --- Markup -----------------------------------------------------------------------------
 
+/// Discord counts the length of a post in UTF-16 units, so an emoji can count as two.
 fn utf16(c: char) -> usize {
     c.len_utf16()
 }
@@ -425,7 +442,8 @@ fn len(s: &str) -> usize {
     s.chars().map(utf16).sum()
 }
 
-/// Plain text that Discord should show as typed.
+/// Escape a text so that Discord shows it as typed. URLs stay as they are, because an escape would break
+/// them.
 fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for (i, word) in s.split(' ').enumerate() {
@@ -446,8 +464,8 @@ fn plain(s: &str) -> String {
     out
 }
 
-/// The JSON of a message. `allowed_mentions` is always there: only the accounts the board
-/// names are pinged, whatever the text says.
+/// A card as the JSON of a post. `allowed_mentions` is always there. It makes Discord ping only the
+/// accounts that the board names, even if the text contains `@everyone`.
 fn render(card: &Card) -> Value {
     let pings: Vec<String> = card.mentions.iter().map(|u| format!("<@{u}>")).collect();
     let mut head: Vec<String> =
@@ -488,7 +506,7 @@ fn render(card: &Card) -> Value {
     json!({"content": content, "allowed_mentions": {"parse": [], "users": card.mentions}, "flags": SUPPRESS_EMBEDS})
 }
 
-/// Discord's `<…>` references back to words. Mentions of the bot itself go away.
+/// Translate Discord's `<…>` references to words. Mentions of `me`, the bot, disappear from the text.
 fn undo(s: &str, me: &str, people: &[Value], channel: &dyn Fn(&str) -> String) -> String {
     let (mut out, mut rest) = (String::new(), s);
     while let Some(at) = rest.find('<') {
