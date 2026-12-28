@@ -109,6 +109,32 @@ do not start.
 You can do step 3 on your own machine before you tag. Put the five archives and `SHA256SUMS` in `dist/`,
 then run `node scripts/prepare-npm.mjs dist/SHA256SUMS && node scripts/try-release.mjs dist`.
 
+### Release from your own machine
+
+If GitHub does not start jobs, one Linux machine can build and publish a release. Nothing then runs the
+Mac and Windows programs before people do, and there is no signed statement about who built the files.
+So use this way for a release candidate, and say in its notes what nobody has tried.
+
+1. Run the steps of `.github/workflows/ci.yml` on that machine.
+2. Build from the tagged commit, then try the result.
+
+   ```sh
+   git tag -a v0.2.0-rc.1 -m "Agent Board 0.2.0-rc.1"
+   git switch --detach v0.2.0-rc.1
+   scripts/build-release.sh dist
+   node scripts/prepare-npm.mjs dist/SHA256SUMS
+   node scripts/try-release.mjs dist
+   ```
+
+3. Publish the tag, the files and the npm package.
+
+   ```sh
+   git push origin v0.2.0-rc.1
+   scripts/release-notes.sh 0.2.0-rc.1 > notes.md
+   gh release create v0.2.0-rc.1 dist/* --verify-tag --prerelease --title v0.2.0-rc.1 --notes-file notes.md
+   (cd npm && npm publish --tag next --provenance=false)
+   ```
+
 ### When it fails
 
 - **The GitHub release does not exist yet.** Nobody has seen the version. Delete the tag with

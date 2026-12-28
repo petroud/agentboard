@@ -12,7 +12,7 @@ const archives = [
   'agentboard-aarch64-unknown-linux-musl.tar.gz',
   'agentboard-x86_64-apple-darwin.tar.gz',
   'agentboard-aarch64-apple-darwin.tar.gz',
-  'agentboard-x86_64-pc-windows-msvc.zip',
+  'agentboard-x86_64-windows.zip',
 ];
 const output = here('npm/checksums.json');
 

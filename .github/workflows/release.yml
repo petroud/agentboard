@@ -81,7 +81,7 @@ jobs:
           cp LICENSE README.md pack/
           if [ "$RUNNER_OS" = Windows ]; then
             cp "target/$TARGET/release/agentboard.exe" pack/
-            (cd pack && 7z a "../dist/agentboard-$TARGET.zip" agentboard.exe LICENSE README.md)
+            (cd pack && 7z a ../dist/agentboard-x86_64-windows.zip agentboard.exe LICENSE README.md)
           else
             cp "target/$TARGET/release/agentboard" pack/
             tar -czf "dist/agentboard-$TARGET.tar.gz" -C pack agentboard LICENSE README.md

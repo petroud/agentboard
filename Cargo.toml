@@ -45,7 +45,8 @@ disabled-strategies = ["quick-install"]
 [package.metadata.binstall.overrides.'cfg(target_os = "linux")']
 pkg-url = "{ repo }/releases/download/v{ version }/agentboard-{ target-arch }-unknown-linux-musl{ archive-suffix }"
 
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
+pkg-url = "{ repo }/releases/download/v{ version }/agentboard-{ target-arch }-windows{ archive-suffix }"
 pkg-fmt = "zip"
 
 [profile.dev]
