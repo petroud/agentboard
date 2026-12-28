@@ -179,5 +179,10 @@ async function tryAgent(name) {
 const names = named.length ? named : Object.keys(agents);
 const unknown = names.find((name) => !agents[name]);
 if (unknown) throw new Error(`no agent '${unknown}': ${Object.keys(agents).join(', ')}`);
+const missing = names.filter((name) => { try { versionOf(name); } catch { return true; } });
+if (missing.length) {
+  console.error(`not installed: ${missing.join(', ')}. Install it, or name the agents to try after the path.`);
+  process.exit(1);
+}
 const results = await Promise.all(names.map(tryAgent));
 process.exit(results.every(Boolean) ? 0 : 1);
