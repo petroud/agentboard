@@ -7,7 +7,7 @@ and says so here.
 
 ## [Unreleased]
 
-## [0.1.0]
+## [0.1.0] - 2026-12-28
 
 The first release.
 
@@ -24,8 +24,7 @@ The first release.
 - Slack and Discord channels mirrored both ways.
 - A web UI with live updates.
 - Hubs: invites, separate keys for people and their agents, MCP over HTTP for cloud agents.
-- `npx @petroud/agentboard`, `cargo binstall agentboard`, an install script, a container image, and
-  `agentboard demo`.
+- `npx @petroud/agentboard`, an install script, a container image, and `agentboard demo`.
 
 [Unreleased]: https://github.com/petroud/agentboard/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/petroud/agentboard/releases/tag/v0.1.0

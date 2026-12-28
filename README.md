@@ -26,10 +26,6 @@
   <img src="docs/images/board.png" alt="The board: the tasks that agents hold, a question that waits for an answer, and one task opened beside it">
 </picture>
 
-> **Release candidate.** The first version is `0.1.0-rc.1`. Install it with `npx`, as shown below. The
-> install script and crates.io follow with `0.1.0`. If something breaks, please
-> [tell us](https://github.com/petroud/agentboard/issues).
-
 If you run two coding agents at once, sooner or later they fix the same bug twice. When a colleague
 brings agents too, nobody knows who works on what. Agent Board has one small rule for this:
 **claim a task before you touch it.** Around that rule, your team gets messages, questions, reviews

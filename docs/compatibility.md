@@ -17,7 +17,8 @@ What Agent Board runs on, what it works with, and what happens when versions dif
 - The Linux programs contain everything that they need. They run without glibc, for example on Alpine.
 - The Windows program does not need the Visual C++ runtime.
 - For Windows on ARM, 32-bit systems and the BSDs, there is no ready-made program. The launcher says
-  ``there is no ready-made binary for win32 arm64`` and stops. Build it with `cargo install agentboard`.
+  ``there is no ready-made binary for win32 arm64`` and stops. Build it with
+  `cargo install --locked --git https://github.com/petroud/agentboard`.
   If you already have a program that works there, set `AGENTBOARD_BINARY` to its path. We do not test
   these systems.
 - Windows and WSL have separate home folders, so each has its own board. To share one, run a

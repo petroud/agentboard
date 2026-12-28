@@ -85,7 +85,7 @@ test('names the way out on an unsupported platform', async (t) => {
   const preload = fileURLToPath(new URL('unsupported.cjs', import.meta.url));
   const result = await run(process.execPath, ['--require', preload, s.launcher], { env: s.env });
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /no ready-made binary for sunos .*\n.*cargo install agentboard/);
+  assert.match(result.stderr, /no ready-made binary for sunos .*\n.*cargo install .*petroud\/agentboard/);
 });
 
 test('runs AGENTBOARD_BINARY without downloading, and says when it is not there', async (t) => {
